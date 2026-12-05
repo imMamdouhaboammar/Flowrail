@@ -552,6 +552,17 @@ impl CorridorMcpEngine {
     }
 
     fn tool_open(&mut self, args: &Value) -> Result<String> {
+        if let Some(existing) = &self.session
+            && existing.has_outstanding_checkpoints()
+        {
+            return Err(anyhow!(
+                "ACTIVE_SESSION_CONFLICT: Corridor {} still has {} uncommitted checkpoint(s). \
+                Roll back or complete the active session before opening a new corridor.",
+                existing.plan.corridor_id,
+                existing.checkpoints.len()
+            ));
+        }
+
         let entry_symbol = args
             .get("entry_symbol")
             .and_then(|v| v.as_str())
@@ -587,8 +598,8 @@ impl CorridorMcpEngine {
             &config,
         )?;
 
-        // Record frecency access
-        self.frecency.record_access(entry_symbol);
+        // Record frecency under the resolved canonical ID; ranking never reads the raw caller string
+        self.frecency.record_access(&plan.entry_gate_symbol);
 
         let detail_level = args
             .get("detail_level")
@@ -799,9 +810,19 @@ impl CorridorMcpEngine {
             .collect();
         let abs_path = self.workspace_root.join(&rel_path);
         let (original_content, file_existed_originally) =
-            session.get_or_snapshot_file(gate_index, &rel_path);
-        let current_disk_content =
-            fs::read_to_string(&abs_path).unwrap_or_else(|_| original_content.clone());
+            session.get_or_snapshot_file(gate_index, &rel_path)?;
+        let current_disk_content = match fs::read_to_string(&abs_path) {
+            Ok(content) => content,
+            // Only a missing file has no disk content; any other read failure must stop the edit instead of silently editing the stale snapshot.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => original_content.clone(),
+            Err(e) => {
+                return Err(anyhow!(
+                    "SNAPSHOT_READ_FAILED: Cannot read {}: {}",
+                    rel_path,
+                    e
+                ));
+            }
+        };
 
         let new_content = if let Some(full) = args.get("new_file_content").and_then(|v| v.as_str())
         {
@@ -826,7 +847,7 @@ impl CorridorMcpEngine {
         let contract_diff =
             flowrail_core::contract::ContractHasher::diff_surfaces(&pre_contracts, &post_contracts);
 
-        let diagnostics = TsGateVerifier::verify_gate_edit(
+        let verification = TsGateVerifier::verify_gate_edit(
             &self.workspace_root,
             &rel_path,
             &new_content,
@@ -836,7 +857,10 @@ impl CorridorMcpEngine {
                 self.run_tsc_on_advance
             },
         )?;
-        let typecheck_ran = !dry_run && self.run_tsc_on_advance;
+        let diagnostics = verification.diagnostics;
+        let syntax_clean = verification.syntax_clean;
+        // Report what the compiler actually did, not what configuration requested.
+        let typecheck_ran = verification.typecheck_ran;
         let diagnostics_scope = if typecheck_ran {
             "syntax_and_tsc"
         } else {
@@ -864,7 +888,7 @@ impl CorridorMcpEngine {
                 "impacted_callers": impacted_callers,
                 "pre_contract_hash": pre_hash,
                 "post_contract_hash": post_hash,
-                "syntax_clean": diagnostics.is_empty(),
+                "syntax_clean": syntax_clean,
                 "typecheck_ran": false,
                 "diagnostics_scope": "syntax_only",
                 "diagnostics_clean": diagnostics.is_empty(),
@@ -880,8 +904,8 @@ impl CorridorMcpEngine {
         }
         fs::write(&abs_path, &new_content)?;
 
-        // Record frecency and invalidate git cache
-        self.frecency.record_access(&rel_path);
+        // Record frecency under the gate's canonical symbol ID and invalidate git cache
+        self.frecency.record_access(&gate.node.symbol_id);
         self.git_resolver.invalidate();
 
         session.record_proposed_edit(
@@ -913,7 +937,7 @@ impl CorridorMcpEngine {
             "impacted_callers": impacted_callers,
             "pre_contract_hash": pre_hash,
             "post_contract_hash": post_hash,
-            "syntax_clean": diagnostics.is_empty(),
+            "syntax_clean": syntax_clean,
             "typecheck_ran": typecheck_ran,
             "diagnostics_scope": diagnostics_scope,
             "diagnostics_clean": diagnostics.is_empty(),
@@ -934,6 +958,22 @@ impl CorridorMcpEngine {
             .session
             .as_mut()
             .ok_or_else(|| anyhow!("No active corridor session."))?;
+
+        // A stored clean verdict covers only the exact bytes it was computed
+        // for; refuse to advance if the gate file changed on disk since.
+        if let Ok(idx) = session.current_gate_index()
+            && let Some(chk) = session.checkpoints.get(&idx)
+            && let Some(proposed) = &chk.proposed_content
+        {
+            let disk =
+                fs::read_to_string(self.workspace_root.join(&chk.file_path)).unwrap_or_default();
+            if disk != *proposed {
+                return Err(anyhow!(
+                    "STALE_VERDICT: {} changed on disk after its verification verdict was recorded. Re-run corridor_propose_edit so the current bytes are verified before advancing.",
+                    chk.file_path
+                ));
+            }
+        }
 
         let new_phase = session.advance_gate()?;
         let state_file = self.workspace_root.join(".corridor/active_session.json");
@@ -1077,8 +1117,8 @@ fn compute_unified_diff(file_path: &str, before: &str, after: &str) -> String {
     if before == after {
         return String::new();
     }
-    let before_lines: Vec<&str> = before.lines().collect();
-    let after_lines: Vec<&str> = after.lines().collect();
+    let before_lines: Vec<&str> = before.split_terminator('\n').collect();
+    let after_lines: Vec<&str> = after.split_terminator('\n').collect();
     // A line's identity includes its trailing newline; only the final line can lack one,
     // so a final line whose newline status differs is never part of the common affixes.
     let before_no_newline = !before.is_empty() && !before.ends_with('\n');
@@ -1138,7 +1178,8 @@ mod tests {
 
     // Lines of `content` as (text, ends_with_newline); only the final line can lack a newline.
     fn split_lines(content: &str) -> Vec<(&str, bool)> {
-        let mut lines: Vec<(&str, bool)> = content.lines().map(|l| (l, true)).collect();
+        let mut lines: Vec<(&str, bool)> =
+            content.split_terminator('\n').map(|l| (l, true)).collect();
         if !content.is_empty()
             && !content.ends_with('\n')
             && let Some(last) = lines.last_mut()
@@ -1160,7 +1201,7 @@ mod tests {
     // the resulting content, so tests compare applied bytes rather than '+' markers.
     fn apply_unified_diff(before: &str, diff: &str) -> String {
         let before_lines = split_lines(before);
-        let mut diff_lines = diff.lines();
+        let mut diff_lines = diff.split_terminator('\n');
         let header = diff_lines
             .by_ref()
             .find(|l| l.starts_with("@@"))
@@ -1286,6 +1327,12 @@ mod tests {
         assert_round_trip("alpha\nbeta\n", "beta\n");
         assert_round_trip("alpha\nbeta\n", "alpha\n");
         assert_round_trip("a\nb\nc\nd\n", "a\nd\n");
+    }
+
+    #[test]
+    fn test_diff_preserves_crlf_and_detects_line_ending_changes() {
+        assert_round_trip("alpha\r\nbeta\r\n", "alpha\r\nBETA\r\n");
+        assert_round_trip("alpha\r\nbeta\r\n", "alpha\nbeta\n");
     }
 
     #[test]
