@@ -67,6 +67,12 @@ impl CorridorSession {
         }
     }
 
+    /// Checkpoints are the only rollback record for applied edits, so a session that
+    /// has not completed must not be replaced while any are still outstanding.
+    pub fn has_outstanding_checkpoints(&self) -> bool {
+        self.phase != SessionPhase::Completed && !self.checkpoints.is_empty()
+    }
+
     pub fn check_git_freshness(&self) -> GitFreshness {
         let current_commit = crate::git::GitStatusResolver::get_head_commit(&self.workspace_root);
         let is_stale = match (&self.built_at_commit, &current_commit) {
@@ -110,6 +116,22 @@ impl CorridorSession {
         Ok(gate)
     }
 
+    /// Shared gate-edit validation: the target gate must exist and be the active gate.
+    fn validate_gate_edit(&self, gate_index: usize) -> Result<()> {
+        if gate_index >= self.plan.gates.len() {
+            bail!("Gate index {} out of bounds", gate_index);
+        }
+        let active_idx = self.current_gate_index()?;
+        if gate_index != active_idx {
+            bail!(
+                "OUT_OF_ORDER_EDIT: Cannot edit Gate {} while active gate is {}.",
+                gate_index,
+                active_idx
+            );
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_proposed_edit(
         &mut self,
@@ -122,14 +144,7 @@ impl CorridorSession {
         diagnostics_errors: Vec<String>,
         acknowledge_blast_radius: bool,
     ) -> Result<()> {
-        let active_idx = self.current_gate_index()?;
-        if gate_index != active_idx {
-            bail!(
-                "OUT_OF_ORDER_EDIT: Cannot edit Gate {} while active gate is {}.",
-                gate_index,
-                active_idx
-            );
-        }
+        self.validate_gate_edit(gate_index)?;
 
         let diagnostics_clean = diagnostics_errors.is_empty();
         let chk = GateCheckpoint {
@@ -160,13 +175,24 @@ impl CorridorSession {
         Ok(())
     }
 
-    pub fn get_or_snapshot_file(&self, gate_index: usize, file_path: &str) -> (String, bool) {
+    pub fn get_or_snapshot_file(
+        &self,
+        gate_index: usize,
+        file_path: &str,
+    ) -> Result<(String, bool)> {
         let abs_path = self.workspace_root.join(file_path);
         let file_existed = abs_path.exists();
         let original_content = if let Some(existing) = self.checkpoints.get(&gate_index) {
             existing.original_content.clone()
         } else if file_existed {
-            std::fs::read_to_string(&abs_path).unwrap_or_default()
+            // The snapshot is the rollback source, so a failed read must error instead of masquerading as empty content.
+            std::fs::read_to_string(&abs_path).map_err(|e| {
+                anyhow!(
+                    "SNAPSHOT_READ_FAILED: Cannot read {} to snapshot its original content: {}",
+                    file_path,
+                    e
+                )
+            })?
         } else {
             String::new()
         };
@@ -175,7 +201,7 @@ impl CorridorSession {
             .get(&gate_index)
             .map(|c| c.file_existed_originally)
             .unwrap_or(file_existed);
-        (original_content, file_existed_originally)
+        Ok((original_content, file_existed_originally))
     }
 
     pub fn propose_gate_edit(
@@ -186,9 +212,12 @@ impl CorridorSession {
         post_contract_hash: &str,
         acknowledge_blast_radius: bool,
     ) -> Result<()> {
+        // Reject invalid gate order before any snapshot, directory creation or write.
+        self.validate_gate_edit(gate_index)?;
+
         let abs_path = self.workspace_root.join(file_path);
         let (original_content, file_existed_originally) =
-            self.get_or_snapshot_file(gate_index, file_path);
+            self.get_or_snapshot_file(gate_index, file_path)?;
 
         let pre_hash = self
             .checkpoints
@@ -323,8 +352,19 @@ impl CorridorSession {
             let abs_path = self.workspace_root.join(&chk.file_path);
             if chk.file_existed_originally {
                 std::fs::write(&abs_path, &chk.original_content)?;
-            } else if abs_path.exists() {
-                let _ = std::fs::remove_file(&abs_path);
+            } else {
+                match std::fs::remove_file(&abs_path) {
+                    Ok(()) => {}
+                    // Already absent is the state rollback restores, not a failure.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => bail!(
+                        "ROLLBACK_REMOVAL_FAILED: Could not remove newly created file {} \
+                        while rolling back to gate {}: {}. Checkpoint retained for retry.",
+                        chk.file_path,
+                        target_gate,
+                        e
+                    ),
+                }
             }
             restored_files.push((abs_path, chk.file_path.clone()));
             self.checkpoints.remove(&k);
@@ -345,20 +385,46 @@ impl CorridorSession {
     }
 
     pub fn save_to_disk(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        use std::fs::OpenOptions;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
         let serialized = serde_json::to_string_pretty(self)?;
-        // Stage beside the target and rename, so a crash mid-save keeps the previous journal intact.
-        let tmp_path = path.with_extension("json.tmp");
-        let mut tmp_file = std::fs::File::create(&tmp_path)?;
-        tmp_file.write_all(serialized.as_bytes())?;
-        tmp_file.sync_all()?;
-        drop(tmp_file);
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err.into());
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        Ok(())
+        for _ in 0..16 {
+            let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = parent.join(format!(
+                ".flowrail-journal-{}-{sequence}.tmp",
+                std::process::id()
+            ));
+            let mut tmp_file = match options.open(&tmp_path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            };
+            let written = tmp_file
+                .write_all(serialized.as_bytes())
+                .and_then(|()| tmp_file.sync_all());
+            drop(tmp_file);
+            if let Err(err) = written.and_then(|()| std::fs::rename(&tmp_path, path)) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+            #[cfg(unix)]
+            std::fs::File::open(parent)?.sync_all()?;
+            return Ok(());
+        }
+        bail!("Cannot reserve a new checkpoint staging file")
     }
 }
