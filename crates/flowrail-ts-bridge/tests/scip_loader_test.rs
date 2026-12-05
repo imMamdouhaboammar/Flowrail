@@ -13,7 +13,11 @@ fn edge_between(graph: &CodebaseGraph, from: &str, to: &str) -> Option<(EdgeKind
     Some((edge.kind, edge.call_site_line))
 }
 
-fn edge_confidence_between(graph: &CodebaseGraph, from: &str, to: &str) -> Option<(EdgeKind, EdgeConfidence)> {
+fn edge_confidence_between(
+    graph: &CodebaseGraph,
+    from: &str,
+    to: &str,
+) -> Option<(EdgeKind, EdgeConfidence)> {
     let from_idx = graph.get_node_index(from)?;
     let to_idx = graph.get_node_index(to)?;
     let edge_idx = graph.graph.find_edge(from_idx, to_idx)?;
@@ -222,6 +226,9 @@ import legacyMain from "./legacy";
 export function run(): number {
     return defaultHandler() + uno() + widgets.two() + legacyMain();
 }
+export function namespaceDefault(): number {
+    return widgets.default();
+}
 "#;
     fs::write(temp_dir.join("src/consumer.ts"), consumer_code).unwrap();
 
@@ -268,8 +275,17 @@ export function run(): number {
         );
     }
 
-    // Exactly the four precise edges exist; the unused namespace adds none.
-    assert_eq!(graph.edge_count(), 4);
+    assert_eq!(
+        edge_confidence_between(
+            &graph,
+            "src/consumer.ts#namespaceDefault",
+            "src/widgets.ts#defaultHandler",
+        ),
+        precise_call,
+        "the namespace's default member binds the default export, not its declaration name"
+    );
+    // Four edges for run and one for namespaceDefault; unused bindings add none.
+    assert_eq!(graph.edge_count(), 5);
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

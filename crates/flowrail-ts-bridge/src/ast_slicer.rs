@@ -145,7 +145,6 @@ impl TsAstSlicer {
         // `export default <identifier>` marks an existing declaration as the default export
         for local in &default_export_locals {
             if let Some(sym) = symbols.iter_mut().find(|s| &s.name == local) {
-                sym.is_exported = true;
                 sym.is_default_export = true;
             }
         }
@@ -183,7 +182,7 @@ impl TsAstSlicer {
                     name,
                     byte_range: (start, end),
                     line_range,
-                    is_exported: true,
+                    is_exported: false,
                     is_default_export: true,
                     is_static: false,
                     is_contract: false,
@@ -194,7 +193,7 @@ impl TsAstSlicer {
             ExportDefaultDeclarationKind::ClassDeclaration(cls) => Self::extract_class_symbols(
                 cls,
                 default_decl.span,
-                true,
+                false,
                 true,
                 source_text,
                 line_starts,
@@ -204,7 +203,7 @@ impl TsAstSlicer {
                     name: iface.id.name.to_string(),
                     byte_range: (start, end),
                     line_range,
-                    is_exported: true,
+                    is_exported: false,
                     is_default_export: true,
                     is_static: false,
                     is_contract: true,

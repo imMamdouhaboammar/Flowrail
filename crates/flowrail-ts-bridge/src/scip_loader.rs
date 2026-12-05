@@ -249,7 +249,7 @@ impl ScipGraphBuilder {
         let resolver = TsConfigResolver::load_from_workspace(workspace_root).unwrap_or_default();
         let mut file_symbols_map: HashMap<String, Vec<SemanticNode>> = HashMap::new();
         let mut file_imports_map: HashMap<String, Vec<ExtractedImport>> = HashMap::new();
-        let mut file_default_export_map: HashMap<String, String> = HashMap::new();
+        let mut file_default_export_map: HashMap<String, (String, bool)> = HashMap::new();
 
         // Pass 1: Parse all symbols and imports in every TS file
         for file in &all_ts_files {
@@ -292,7 +292,8 @@ impl ScipGraphBuilder {
             for sym in symbols {
                 let node = Self::upsert_ast_symbol(&mut graph, &rel_path, &sym);
                 if sym.is_default_export {
-                    file_default_export_map.insert(rel_path.clone(), node.symbol_id.clone());
+                    file_default_export_map
+                        .insert(rel_path.clone(), (node.symbol_id.clone(), sym.is_exported));
                 }
                 node_list.push(node);
             }
@@ -343,15 +344,18 @@ impl ScipGraphBuilder {
                         }
 
                         for target_node in target_nodes {
+                            let default = file_default_export_map.get(&target_rel_str);
+                            let is_default =
+                                default.is_some_and(|(id, _)| *id == target_node.symbol_id);
+                            let default_only =
+                                is_default && default.is_some_and(|(_, named)| !named);
                             let is_match = if specifier.imported_name == "default" {
                                 // Default imports bind only the module's default export
-                                file_default_export_map.get(&target_rel_str)
-                                    == Some(&target_node.symbol_id)
+                                is_default
                             } else if specifier.imported_name == "*" {
-                                // `export * from ...` re-exports every exported name
                                 target_node.is_exported
                             } else {
-                                target_node.display_name == specifier.imported_name
+                                !default_only && target_node.display_name == specifier.imported_name
                             };
 
                             if !is_match {
@@ -367,11 +371,17 @@ impl ScipGraphBuilder {
                                 (usize, bool),
                             > = std::collections::BTreeMap::new();
                             for site in &sites {
-                                if specifier.imported_name == "*"
-                                    && site.member_name.as_deref()
-                                        != Some(target_node.display_name.as_str())
-                                {
-                                    continue;
+                                if specifier.imported_name == "*" {
+                                    let member_matches = match site.member_name.as_deref() {
+                                        Some("default") => is_default,
+                                        Some(member) => {
+                                            !default_only && member == target_node.display_name
+                                        }
+                                        None => false,
+                                    };
+                                    if !member_matches {
+                                        continue;
+                                    }
                                 }
 
                                 let mut attributed = false;
@@ -612,7 +622,7 @@ impl ScipGraphBuilder {
             role,
             signature_hash: sym.signature_hash.clone(),
             mutates_domain_state: sym.mutates_state,
-            is_exported: sym.is_exported,
+            is_exported: sym.is_exported || sym.is_default_export,
         };
         graph.upsert_node(node.clone());
         node
