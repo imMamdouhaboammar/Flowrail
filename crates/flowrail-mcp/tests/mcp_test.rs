@@ -463,6 +463,73 @@ fn test_mcp_artifact_export_and_enrichment() {
 }
 
 #[test]
+fn test_mcp_grep_regex_and_literal_modes() {
+    let guard = TempDirGuard::new("flowrail_mcp_grep_modes");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    fs::write(
+        temp_dir.join("src/sample.ts"),
+        "alpha foo omega\nbeta bar gamma\nliteral foo|bar line\n",
+    )
+    .unwrap();
+
+    let graph = CodebaseGraph::new();
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
+
+    // Regex mode: alternation matches every line containing foo or bar.
+    let regex_res = engine
+        .dispatch_tool(
+            "corridor_grep",
+            &json!({
+                "query": "foo|bar",
+                "scope": "workspace",
+                "mode": "regex"
+            }),
+        )
+        .unwrap();
+    let regex_json: Value = serde_json::from_str(&regex_res).unwrap();
+    assert_eq!(regex_json["total_matches"], 3);
+    assert_eq!(regex_json["mode"], "regex");
+
+    // Default literal mode: only the line with the exact pipe text matches.
+    let literal_res = engine
+        .dispatch_tool(
+            "corridor_grep",
+            &json!({
+                "query": "foo|bar",
+                "scope": "workspace"
+            }),
+        )
+        .unwrap();
+    let literal_json: Value = serde_json::from_str(&literal_res).unwrap();
+    assert_eq!(literal_json["total_matches"], 1);
+    assert_eq!(literal_json["mode"], "literal");
+
+    // Malformed regex surfaces an actionable error instead of silent literal fallback.
+    let bad_regex = engine.dispatch_tool(
+        "corridor_grep",
+        &json!({
+            "query": "foo(",
+            "scope": "workspace",
+            "mode": "regex"
+        }),
+    );
+    let err = bad_regex.expect_err("malformed regex must error");
+    assert!(format!("{err}").contains("Invalid regex"), "got: {err}");
+
+    // Unknown mode is rejected.
+    let bad_mode = engine.dispatch_tool(
+        "corridor_grep",
+        &json!({
+            "query": "foo",
+            "scope": "workspace",
+            "mode": "fuzzy"
+        }),
+    );
+    assert!(bad_mode.is_err());
+}
+
+#[test]
 fn test_mcp_borrowed_patterns_confidence_detail_level_and_def_first() {
     let temp_dir = std::env::temp_dir().join(format!(
         "flowrail_borrowed_test_{}",
@@ -1038,68 +1105,74 @@ fn test_advance_rejects_verdict_when_file_changed_externally() {
 }
 
 #[test]
-fn test_mcp_grep_regex_and_literal_modes() {
-    let guard = TempDirGuard::new("flowrail_mcp_grep_modes");
-    let temp_dir = guard.path().to_path_buf();
+fn test_propose_edit_insertion_diff_round_trip_coordinates() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_mcp_insert_diff_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
     fs::create_dir_all(temp_dir.join("src")).unwrap();
-    fs::write(
-        temp_dir.join("src/sample.ts"),
-        "alpha foo omega\nbeta bar gamma\nliteral foo|bar line\n",
-    )
-    .unwrap();
 
-    let graph = CodebaseGraph::new();
+    let original = "export function greet(name: string): string {\n    return name;\n}\n";
+    let target_file = temp_dir.join("src/greet.ts");
+    fs::write(&target_file, original).unwrap();
+
+    let mut graph = CodebaseGraph::new();
+    graph.upsert_node(SemanticNode {
+        symbol_id: "src/greet.ts#greet".to_string(),
+        display_name: "greet".to_string(),
+        file_path: "src/greet.ts".to_string(),
+        byte_range: (0, original.len()),
+        line_range: (1, 3),
+        role: NodeRole::EntryGate,
+        signature_hash: "h1".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    });
+
     let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
-
-    // Regex mode: alternation matches every line containing foo or bar.
-    let regex_res = engine
+    engine
         .dispatch_tool(
-            "corridor_grep",
+            "flowrail_open",
             &json!({
-                "query": "foo|bar",
-                "scope": "workspace",
-                "mode": "regex"
+                "entry_symbol": "src/greet.ts#greet",
+                "intent": "READ_FLOW"
             }),
         )
         .unwrap();
-    let regex_json: Value = serde_json::from_str(&regex_res).unwrap();
-    assert_eq!(regex_json["total_matches"], 3);
-    assert_eq!(regex_json["mode"], "regex");
 
-    // Default literal mode: only the line with the exact pipe text matches.
-    let literal_res = engine
-        .dispatch_tool(
-            "corridor_grep",
-            &json!({
-                "query": "foo|bar",
-                "scope": "workspace"
-            }),
-        )
+    // Pure insertion of one line after original line 1.
+    let proposed = "export function greet(name: string): string {\n    const prefix = \"hi\";\n    return name;\n}\n";
+    let args = json!({
+        "gate_index": 0,
+        "new_file_content": proposed
+    });
+
+    let mut dry_args = args.clone();
+    dry_args["dry_run"] = json!(true);
+    let dry_res = engine
+        .dispatch_tool("flowrail_propose_edit", &dry_args)
         .unwrap();
-    let literal_json: Value = serde_json::from_str(&literal_res).unwrap();
-    assert_eq!(literal_json["total_matches"], 1);
-    assert_eq!(literal_json["mode"], "literal");
-
-    // Malformed regex surfaces an actionable error instead of silent literal fallback.
-    let bad_regex = engine.dispatch_tool(
-        "corridor_grep",
-        &json!({
-            "query": "foo(",
-            "scope": "workspace",
-            "mode": "regex"
-        }),
+    let dry_json: Value = serde_json::from_str(&dry_res).unwrap();
+    let dry_diff = dry_json["diff"].as_str().unwrap();
+    assert!(
+        dry_diff.contains("@@ -1,0 +2,1 @@"),
+        "pure insertion must encode the preceding-line count as the old start\ndiff:\n{dry_diff}"
     );
-    let err = bad_regex.expect_err("malformed regex must error");
-    assert!(format!("{err}").contains("Invalid regex"), "got: {err}");
-
-    // Unknown mode is rejected.
-    let bad_mode = engine.dispatch_tool(
-        "corridor_grep",
-        &json!({
-            "query": "foo",
-            "scope": "workspace",
-            "mode": "fuzzy"
-        }),
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        original,
+        "dry_run must not write to disk"
     );
-    assert!(bad_mode.is_err());
+
+    let apply_res = engine
+        .dispatch_tool("flowrail_propose_edit", &args)
+        .unwrap();
+    let apply_json: Value = serde_json::from_str(&apply_res).unwrap();
+    assert_eq!(
+        apply_json["diff"].as_str().unwrap(),
+        dry_diff,
+        "dry-run and applied edits must return the same diff for identical input"
+    );
+    assert_eq!(fs::read_to_string(&target_file).unwrap(), proposed);
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }

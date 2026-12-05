@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn write_sample(dir_name: &str, content: &str) -> (PathBuf, PathBuf) {
-    let temp_dir = std::env::temp_dir().join(dir_name);
+    let temp_dir = std::env::temp_dir().join(format!("{dir_name}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
     fs::create_dir_all(&temp_dir).unwrap();
     let sample_file = temp_dir.join("sample.ts");
