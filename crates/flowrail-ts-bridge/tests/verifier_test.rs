@@ -88,6 +88,7 @@ fn write_fake_compiler(dir: &Path, body: &str) -> PathBuf {
 
 #[test]
 fn test_verifier_missing_compiler_fails_closed() {
+    let _guard = FAKE_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = fake_compiler_workspace("missing");
     let missing = dir.join("no-such-npx");
     let result =
