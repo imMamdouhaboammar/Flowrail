@@ -270,3 +270,23 @@ fn test_grep_duplicate_input_paths_scanned_once() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_grep_distinct_paths_are_not_deduplicated_by_lossy_display() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "flowrail_grep_path_identity_{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let a = PathBuf::from(OsString::from_vec(b"entry-\xff.ts".to_vec()));
+    let b = PathBuf::from(OsString::from_vec(b"entry-\xfe.ts".to_vec()));
+    fs::write(root.join(&a), "const shared = 1;\n").unwrap();
+    fs::write(root.join(&b), "const shared = 2;\n").unwrap();
+    let report = CorridorGrep::search(&root, &[a, b], "shared", false, None, 0, 10, None);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(report.unwrap().total_matches, 2);
+}

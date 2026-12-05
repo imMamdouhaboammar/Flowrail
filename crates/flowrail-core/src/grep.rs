@@ -57,7 +57,7 @@ impl CorridorGrep {
         let re = Regex::new(&pattern_str)?;
 
         // Canonical path order before limiting, so the selected subset never depends on caller order.
-        let mut ordered: Vec<(String, PathBuf)> = files
+        let mut ordered: Vec<(PathBuf, PathBuf)> = files
             .iter()
             .map(|file_path| {
                 let full_path = if file_path.is_absolute() {
@@ -66,8 +66,8 @@ impl CorridorGrep {
                     workspace_root.join(file_path)
                 };
                 let rel_path = match full_path.strip_prefix(workspace_root) {
-                    Ok(p) => p.to_string_lossy().to_string(),
-                    Err(_) => file_path.to_string_lossy().to_string(),
+                    Ok(p) => p.to_path_buf(),
+                    Err(_) => file_path.clone(),
                 };
                 (rel_path, full_path)
             })
@@ -87,7 +87,7 @@ impl CorridorGrep {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            let rel_path = rel_path.clone();
+            let rel_path = rel_path.to_string_lossy().into_owned();
 
             let git_status = git_resolver
                 .map(|r| r.get_file_status(&rel_path))
