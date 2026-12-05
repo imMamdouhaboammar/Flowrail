@@ -220,12 +220,28 @@ fn write_dense_hit_files(temp_dir: &std::path::Path) -> Vec<PathBuf> {
     paths
 }
 
+struct GrepOrderingFixture(PathBuf);
+
+impl GrepOrderingFixture {
+    fn new(case: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("flowrail_grep_{case}_{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for GrepOrderingFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn test_grep_limited_results_stable_across_input_orders() {
-    let temp_dir = std::env::temp_dir().join("flowrail_grep_order_test");
-    let _ = fs::remove_dir_all(&temp_dir);
-    fs::create_dir_all(&temp_dir).unwrap();
-    let files = write_dense_hit_files(&temp_dir);
+    let fixture = GrepOrderingFixture::new("order");
+    let temp_dir = &fixture.0;
+    let files = write_dense_hit_files(temp_dir);
 
     let orders: Vec<Vec<PathBuf>> = vec![
         files.clone(),
@@ -236,7 +252,7 @@ fn test_grep_limited_results_stable_across_input_orders() {
     let mut formatted_reports = Vec::new();
     for order in &orders {
         let report =
-            CorridorGrep::search(&temp_dir, order, "needle", false, None, 0, 4, None).unwrap();
+            CorridorGrep::search(temp_dir, order, "needle", false, None, 0, 4, None).unwrap();
         formatted_reports.push(CorridorGrep::format_report_compact(&report));
     }
 
@@ -244,31 +260,25 @@ fn test_grep_limited_results_stable_across_input_orders() {
     assert_eq!(formatted_reports[0], formatted_reports[2]);
 
     // Canonical subset: sorted path order fills the limit from a_first.ts on.
-    let report =
-        CorridorGrep::search(&temp_dir, &files, "needle", false, None, 0, 4, None).unwrap();
+    let report = CorridorGrep::search(temp_dir, &files, "needle", false, None, 0, 4, None).unwrap();
     let names: Vec<&str> = report.files.iter().map(|f| f.file_path.as_str()).collect();
     assert_eq!(names, ["a_first.ts", "b_second.ts"]);
     assert_eq!(report.total_matches, 4);
-
-    let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
 fn test_grep_duplicate_input_paths_scanned_once() {
-    let temp_dir = std::env::temp_dir().join("flowrail_grep_dedup_test");
-    let _ = fs::remove_dir_all(&temp_dir);
-    fs::create_dir_all(&temp_dir).unwrap();
-    let files = write_dense_hit_files(&temp_dir);
+    let fixture = GrepOrderingFixture::new("dedup");
+    let temp_dir = &fixture.0;
+    let files = write_dense_hit_files(temp_dir);
 
     let with_dup = vec![files[0].clone(), files[0].clone(), files[1].clone()];
     let report =
-        CorridorGrep::search(&temp_dir, &with_dup, "needle", false, None, 0, 30, None).unwrap();
+        CorridorGrep::search(temp_dir, &with_dup, "needle", false, None, 0, 30, None).unwrap();
 
     let names: Vec<&str> = report.files.iter().map(|f| f.file_path.as_str()).collect();
     assert_eq!(names, ["a_first.ts", "b_second.ts"]);
     assert_eq!(report.total_matches, 6);
-
-    let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[cfg(unix)]
