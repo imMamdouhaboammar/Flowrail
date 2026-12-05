@@ -898,21 +898,15 @@ impl CorridorMcpEngine {
             }))?);
         }
 
-        // Write proposed edit to working tree
-        if let Some(parent) = abs_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&abs_path, &new_content)?;
+        let gate_symbol_id = gate.node.symbol_id.clone();
 
-        // Record frecency under the gate's canonical symbol ID and invalidate git cache
-        self.frecency.record_access(&gate.node.symbol_id);
-        self.git_resolver.invalidate();
-
-        session.record_proposed_edit(
+        // Persist the rollback checkpoint before mutating: success must imply a durable journal.
+        let mut staged_session = session.clone();
+        staged_session.record_proposed_edit(
             gate_index,
             original_content,
             file_existed_originally,
-            new_content,
+            new_content.clone(),
             pre_hash.clone(),
             post_hash.clone(),
             diagnostics.clone(),
@@ -920,7 +914,24 @@ impl CorridorMcpEngine {
         )?;
 
         let state_file = self.workspace_root.join(".corridor/active_session.json");
-        let _ = session.save_to_disk(&state_file);
+        staged_session.save_to_disk(&state_file).map_err(|e| {
+            anyhow!(
+                "CHECKPOINT_PERSISTENCE_FAILED: edit to {} was not applied because its rollback checkpoint could not be saved: {}",
+                rel_path,
+                e
+            )
+        })?;
+        *session = staged_session;
+
+        // Write proposed edit to working tree
+        if let Some(parent) = abs_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&abs_path, &new_content)?;
+
+        // Record frecency under the gate's canonical symbol ID and invalidate git cache
+        self.frecency.record_access(&gate_symbol_id);
+        self.git_resolver.invalidate();
 
         let artifact = FlowrailArtifact::from_session(session, Some(&self.git_resolver));
         let artifact_path = artifact.save_to_workspace(&self.workspace_root).ok();

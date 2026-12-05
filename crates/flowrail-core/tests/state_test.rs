@@ -810,6 +810,73 @@ fn two_gate_session(temp_dir: &std::path::Path) -> CorridorSession {
 }
 
 #[test]
+fn test_save_to_disk_uses_private_staging_and_preserves_unrelated_files() {
+    let guard = TempDirGuard::new("flowrail_state_atomic_save");
+    let temp_dir = guard.path().to_path_buf();
+
+    let gate0 = CorridorGate {
+        gate_index: 0,
+        status: GateStatus::Unlocked,
+        node: SemanticNode {
+            symbol_id: "src/app.ts#main".to_string(),
+            display_name: "main".to_string(),
+            file_path: "src/app.ts".to_string(),
+            byte_range: (0, 10),
+            line_range: (1, 2),
+            role: NodeRole::EntryGate,
+            signature_hash: "hash_orig".to_string(),
+            mutates_domain_state: false,
+            is_exported: true,
+        },
+        upstream_contracts: Vec::new(),
+        downstream_in_corridor: Vec::new(),
+        blast_radius: BlastRadiusReport::safe_internal(),
+    };
+    let plan = CorridorPlan {
+        corridor_id: "cor_atomic_save".to_string(),
+        intent: SliceIntent::MutateContract,
+        entry_gate_symbol: "src/app.ts#main".to_string(),
+        target_mutation_symbol: None,
+        gates: vec![gate0],
+        pruned_nodes: Vec::new(),
+    };
+    let session = CorridorSession::new(plan, temp_dir.clone());
+
+    let journal = temp_dir.join(".corridor/active_session.json");
+    session.save_to_disk(&journal).unwrap();
+    let good_bytes = fs::read(&journal).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(std::str::from_utf8(&good_bytes).unwrap()).unwrap();
+    assert_eq!(parsed["plan"]["corridor_id"], "cor_atomic_save");
+
+    // A leftover staging name from an older version must neither be reused nor removed.
+    let old_staging = journal.with_extension("json.tmp");
+    fs::create_dir_all(&old_staging).unwrap();
+    session.save_to_disk(&journal).unwrap();
+    assert!(old_staging.is_dir());
+    assert!(
+        fs::read_dir(journal.parent().unwrap())
+            .unwrap()
+            .all(|file| {
+                !file
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".flowrail-journal-")
+            })
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&journal).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert_eq!(fs::read(&journal).unwrap(), good_bytes);
+}
+
+#[test]
 fn test_propose_gate_edit_out_of_order_rejected_before_any_write() {
     let guard = TempDirGuard::new("flowrail_state_out_of_order");
     let temp_dir = guard.path().to_path_buf();
