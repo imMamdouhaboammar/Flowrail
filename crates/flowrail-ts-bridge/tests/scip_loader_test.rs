@@ -13,6 +13,18 @@ fn edge_between(graph: &CodebaseGraph, from: &str, to: &str) -> Option<(EdgeKind
     Some((edge.kind, edge.call_site_line))
 }
 
+fn edge_confidence_between(
+    graph: &CodebaseGraph,
+    from: &str,
+    to: &str,
+) -> Option<(EdgeKind, EdgeConfidence)> {
+    let from_idx = graph.get_node_index(from)?;
+    let to_idx = graph.get_node_index(to)?;
+    let edge_idx = graph.graph.find_edge(from_idx, to_idx)?;
+    let weight = &graph.graph[edge_idx];
+    Some((weight.kind, weight.confidence))
+}
+
 #[test]
 fn test_build_from_directory_ast_fallback() {
     let temp_dir = std::env::temp_dir().join(format!("flowrail_scip_test_{}", std::process::id()));
@@ -173,6 +185,342 @@ export function calculateC(): number { return 30; }
             .is_none(),
         "Deleted symbol must be pruned from graph on incremental file update"
     );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+// ---- Issue #57: SCIP occurrences must resolve by full (line, column) ranges ----
+
+use protobuf::{EnumOrUnknown, Message, MessageField};
+use scip::types::{
+    Document, Index as ScipIndex, Metadata, Occurrence, PositionEncoding, SymbolRole, TextEncoding,
+};
+
+/// Converts a byte position in `source` to a SCIP (line, character) pair using
+/// the given column encoding (UTF-8 byte offsets or UTF-16 code units).
+fn scip_position(source: &str, byte_pos: usize, utf16: bool) -> (i32, i32) {
+    let before = &source[..byte_pos];
+    let line = before.matches('\n').count() as i32;
+    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let prefix = &source[line_start..byte_pos];
+    let col = if utf16 {
+        prefix.chars().map(|c| c.len_utf16()).sum::<usize>()
+    } else {
+        prefix.len()
+    };
+    (line, col as i32)
+}
+
+fn scip_occurrence(
+    source: &str,
+    byte_pos: usize,
+    byte_len: usize,
+    symbol: &str,
+    symbol_roles: i32,
+    utf16: bool,
+) -> Occurrence {
+    let (line, col) = scip_position(source, byte_pos, utf16);
+    let text = &source[byte_pos..byte_pos + byte_len];
+    let end_col = col
+        + if utf16 {
+            text.chars().map(|c| c.len_utf16()).sum::<usize>()
+        } else {
+            text.len()
+        } as i32;
+    Occurrence {
+        range: vec![line, col, end_col],
+        symbol: symbol.to_string(),
+        symbol_roles,
+        ..Default::default()
+    }
+}
+
+fn build_scip_graph(
+    dir_name: &str,
+    rel_path: &str,
+    source: &str,
+    occurrences: Vec<Occurrence>,
+    position_encoding: PositionEncoding,
+) -> CodebaseGraph {
+    let temp_dir = std::env::temp_dir().join(format!("{}_{}", dir_name, std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let file_path = temp_dir.join(rel_path);
+    fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+    fs::write(&file_path, source).unwrap();
+
+    let mut metadata = Metadata::new();
+    metadata.text_document_encoding = EnumOrUnknown::new(TextEncoding::UTF8);
+    let mut doc = Document::new();
+    doc.relative_path = rel_path.to_string();
+    doc.occurrences = occurrences;
+    doc.position_encoding = EnumOrUnknown::new(position_encoding);
+    let mut index = ScipIndex::new();
+    index.metadata = MessageField::some(metadata);
+    index.documents = vec![doc];
+    let scip_path = temp_dir.join("index.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+
+    let graph = ScipGraphBuilder::build_from_scip_file(&temp_dir, &scip_path)
+        .expect("SCIP graph should build");
+    let _ = fs::remove_dir_all(&temp_dir);
+    graph
+}
+
+fn graph_has_edge(graph: &CodebaseGraph, from: &str, to: &str) -> bool {
+    let (Some(from_idx), Some(to_idx)) = (graph.get_node_index(from), graph.get_node_index(to))
+    else {
+        return false;
+    };
+    graph
+        .graph
+        .edge_indices()
+        .any(|e| graph.graph.edge_endpoints(e) == Some((from_idx, to_idx)))
+}
+
+fn name_pos(source: &str, decl_prefix: &str) -> usize {
+    source.find(decl_prefix).unwrap() + decl_prefix.len()
+}
+
+#[test]
+fn test_scip_same_line_definitions_keep_distinct_spans_and_edges() {
+    let source = "export function first(): number { return 1; } export function second(): number { return helper(); } export function helper(): number { return 42; }\n";
+    let sym_first = "scip-typescript npm flowrail-test 1.0.0 src/`same-line.ts`/first().";
+    let sym_second = "scip-typescript npm flowrail-test 1.0.0 src/`same-line.ts`/second().";
+    let sym_helper = "scip-typescript npm flowrail-test 1.0.0 src/`same-line.ts`/helper().";
+    let def = SymbolRole::Definition as i32;
+
+    let first_pos = name_pos(source, "export function ");
+    let second_pos = source.find("function second").unwrap() + "function ".len();
+    let helper_pos = source.find("function helper").unwrap() + "function ".len();
+    let call_pos = source.find("return helper()").unwrap() + "return ".len();
+
+    let occurrences = vec![
+        scip_occurrence(source, first_pos, 5, sym_first, def, false),
+        scip_occurrence(source, second_pos, 6, sym_second, def, false),
+        scip_occurrence(source, helper_pos, 6, sym_helper, def, false),
+        scip_occurrence(source, call_pos, 6, sym_helper, 0, false),
+    ];
+    let graph = build_scip_graph(
+        "flowrail_scip_sameline",
+        "src/same-line.ts",
+        source,
+        occurrences,
+        PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+    );
+
+    let first = graph.get_node_by_symbol(sym_first).expect("first node");
+    let second = graph.get_node_by_symbol(sym_second).expect("second node");
+    let helper = graph.get_node_by_symbol(sym_helper).expect("helper node");
+
+    // Each declaration on the shared line keeps its own span.
+    assert_eq!(
+        first.byte_range.0,
+        source.find("export function first").unwrap()
+    );
+    assert_eq!(
+        second.byte_range.0,
+        source.find("export function second").unwrap()
+    );
+    assert_eq!(
+        helper.byte_range.0,
+        source.find("export function helper").unwrap()
+    );
+    assert!(second.byte_range.0 <= call_pos && call_pos < second.byte_range.1);
+    assert!(!(first.byte_range.0 <= call_pos && call_pos < first.byte_range.1));
+    assert_ne!(first.signature_hash, second.signature_hash);
+    assert_ne!(second.signature_hash, helper.signature_hash);
+
+    // The call edge belongs to the second function only.
+    assert!(graph_has_edge(&graph, sym_second, sym_helper));
+    assert!(!graph_has_edge(&graph, sym_first, sym_helper));
+    assert_eq!(graph.edge_count(), 1);
+}
+
+#[test]
+fn test_scip_same_line_definitions_utf16_columns() {
+    // Non-ASCII text before the declarations: UTF-16 columns differ from byte
+    // offsets, so byte-based matching would land inside the wrong span.
+    let source = &"export const label = \"{wide} hello\"; export function first(): number { return 1; } export function second(): number { return helper(); } export function helper(): number { return 42; }\n".replace("{wide}", &"👋".repeat(24));
+    let sym_first = "scip-typescript npm flowrail-test 1.0.0 src/`utf16.ts`/first().";
+    let sym_second = "scip-typescript npm flowrail-test 1.0.0 src/`utf16.ts`/second().";
+    let sym_helper = "scip-typescript npm flowrail-test 1.0.0 src/`utf16.ts`/helper().";
+    let def = SymbolRole::Definition as i32;
+
+    let first_pos = source.find("function first").unwrap() + "function ".len();
+    let second_pos = source.find("function second").unwrap() + "function ".len();
+    let helper_pos = source.find("function helper").unwrap() + "function ".len();
+    let call_pos = source.find("return helper()").unwrap() + "return ".len();
+
+    let occurrences = vec![
+        scip_occurrence(source, first_pos, 5, sym_first, def, true),
+        scip_occurrence(source, second_pos, 6, sym_second, def, true),
+        scip_occurrence(source, helper_pos, 6, sym_helper, def, true),
+        scip_occurrence(source, call_pos, 6, sym_helper, 0, true),
+    ];
+    let graph = build_scip_graph(
+        "flowrail_scip_utf16",
+        "src/utf16.ts",
+        source,
+        occurrences,
+        PositionEncoding::UTF16CodeUnitOffsetFromLineStart,
+    );
+
+    let first = graph.get_node_by_symbol(sym_first).expect("first node");
+    let second = graph.get_node_by_symbol(sym_second).expect("second node");
+    assert_eq!(
+        second.byte_range.0,
+        source.find("export function second").unwrap()
+    );
+    assert!(second.byte_range.0 <= call_pos && call_pos < second.byte_range.1);
+    assert!(!(first.byte_range.0 <= call_pos && call_pos < first.byte_range.1));
+    assert_ne!(first.signature_hash, second.signature_hash);
+
+    assert!(graph_has_edge(&graph, sym_second, sym_helper));
+    assert!(!graph_has_edge(&graph, sym_first, sym_helper));
+    assert_eq!(graph.edge_count(), 1);
+}
+
+#[test]
+fn test_scip_same_line_method_reference_belongs_to_method_not_class() {
+    let source = "export class Worker { alpha(): number { return helper(); } beta(): number { return 2; } } export function helper(): number { return 42; }\n";
+    let sym_worker = "scip-typescript npm flowrail-test 1.0.0 src/`worker.ts`/Worker#";
+    let sym_alpha = "scip-typescript npm flowrail-test 1.0.0 src/`worker.ts`/Worker#alpha().";
+    let sym_beta = "scip-typescript npm flowrail-test 1.0.0 src/`worker.ts`/Worker#beta().";
+    let sym_helper = "scip-typescript npm flowrail-test 1.0.0 src/`worker.ts`/helper().";
+    let def = SymbolRole::Definition as i32;
+
+    let worker_pos = source.find("class Worker").unwrap() + "class ".len();
+    let alpha_pos = source.find("alpha()").unwrap();
+    let beta_pos = source.find("beta()").unwrap();
+    let helper_pos = source.find("function helper").unwrap() + "function ".len();
+    let call_pos = source.find("return helper()").unwrap() + "return ".len();
+
+    let occurrences = vec![
+        scip_occurrence(source, worker_pos, 6, sym_worker, def, false),
+        scip_occurrence(source, alpha_pos, 5, sym_alpha, def, false),
+        scip_occurrence(source, beta_pos, 4, sym_beta, def, false),
+        scip_occurrence(source, helper_pos, 6, sym_helper, def, false),
+        scip_occurrence(source, call_pos, 6, sym_helper, 0, false),
+    ];
+    let graph = build_scip_graph(
+        "flowrail_scip_methods",
+        "src/worker.ts",
+        source,
+        occurrences,
+        PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+    );
+
+    let worker = graph.get_node_by_symbol(sym_worker).expect("Worker node");
+    let alpha = graph.get_node_by_symbol(sym_alpha).expect("alpha node");
+    assert_ne!(alpha.byte_range, worker.byte_range);
+    assert!(alpha.byte_range.0 <= alpha_pos && alpha_pos < alpha.byte_range.1);
+    assert!(!(alpha.byte_range.0 <= beta_pos && beta_pos < alpha.byte_range.1));
+    assert!(worker.byte_range.0 <= beta_pos && beta_pos < worker.byte_range.1);
+
+    // The reference inside alpha's body is owned by the method, not the class.
+    assert!(graph_has_edge(&graph, sym_alpha, sym_helper));
+    assert!(!graph_has_edge(&graph, sym_worker, sym_helper));
+    assert!(!graph_has_edge(&graph, sym_beta, sym_helper));
+    assert_eq!(graph.edge_count(), 1);
+}
+
+#[test]
+fn test_build_from_directory_default_and_namespace_imports_bind_precisely() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "flowrail_import_binding_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    // Module with a default export (declaration form) plus several named exports.
+    let widgets_code = r#"
+export function one(): number { return 1; }
+export function two(): number { return 2; }
+export function three(): number { return 3; }
+export default function defaultHandler(): number { return 0; }
+"#;
+    fs::write(temp_dir.join("src/widgets.ts"), widgets_code).unwrap();
+
+    // Module whose default export is bound via `export default <identifier>`.
+    let legacy_code = r#"
+export function alpha(): number { return 1; }
+export function beta(): number { return 2; }
+function main(): number { return 3; }
+export default main;
+"#;
+    fs::write(temp_dir.join("src/legacy.ts"), legacy_code).unwrap();
+
+    let consumer_code = r#"
+import defaultHandler from "./widgets";
+import { one as uno } from "./widgets";
+import * as widgets from "./widgets";
+import * as unused from "./widgets";
+import legacyMain from "./legacy";
+
+export function run(): number {
+    return defaultHandler() + uno() + widgets.two() + legacyMain();
+}
+export function namespaceDefault(): number {
+    return widgets.default();
+}
+"#;
+    fs::write(temp_dir.join("src/consumer.ts"), consumer_code).unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+
+    let run = "src/consumer.ts#run";
+    let precise_call = Some((EdgeKind::Calls, EdgeConfidence::Extracted));
+
+    // Default imports bind only the default export of each module.
+    assert_eq!(
+        edge_confidence_between(&graph, run, "src/widgets.ts#defaultHandler"),
+        precise_call,
+        "default import must bind the default export only"
+    );
+    assert_eq!(
+        edge_confidence_between(&graph, run, "src/legacy.ts#main"),
+        precise_call,
+        "default import must bind the identifier default export only"
+    );
+    // Aliased named import binds the aliased export.
+    assert_eq!(
+        edge_confidence_between(&graph, run, "src/widgets.ts#one"),
+        precise_call,
+        "aliased named import must bind its named export"
+    );
+    // Namespace member call binds only the accessed member.
+    assert_eq!(
+        edge_confidence_between(&graph, run, "src/widgets.ts#two"),
+        precise_call,
+        "namespace member access must bind the accessed member only"
+    );
+
+    // No edge may leak to unrelated exports of either module.
+    for unrelated in [
+        "src/widgets.ts#three",
+        "src/legacy.ts#alpha",
+        "src/legacy.ts#beta",
+    ] {
+        assert_eq!(
+            edge_confidence_between(&graph, run, unrelated),
+            None,
+            "no edge expected from run to unrelated export {unrelated}"
+        );
+    }
+
+    assert_eq!(
+        edge_confidence_between(
+            &graph,
+            "src/consumer.ts#namespaceDefault",
+            "src/widgets.ts#defaultHandler",
+        ),
+        precise_call,
+        "the namespace's default member binds the default export, not its declaration name"
+    );
+    // Four edges for run and one for namespaceDefault; unused bindings add none.
+    assert_eq!(graph.edge_count(), 5);
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
