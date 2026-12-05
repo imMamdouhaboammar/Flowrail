@@ -67,6 +67,12 @@ impl CorridorSession {
         }
     }
 
+    /// Checkpoints are the only rollback record for applied edits, so a session that
+    /// has not completed must not be replaced while any are still outstanding.
+    pub fn has_outstanding_checkpoints(&self) -> bool {
+        self.phase != SessionPhase::Completed && !self.checkpoints.is_empty()
+    }
+
     pub fn check_git_freshness(&self) -> GitFreshness {
         let current_commit = crate::git::GitStatusResolver::get_head_commit(&self.workspace_root);
         let is_stale = match (&self.built_at_commit, &current_commit) {
@@ -110,6 +116,22 @@ impl CorridorSession {
         Ok(gate)
     }
 
+    /// Shared gate-edit validation: the target gate must exist and be the active gate.
+    fn validate_gate_edit(&self, gate_index: usize) -> Result<()> {
+        if gate_index >= self.plan.gates.len() {
+            bail!("Gate index {} out of bounds", gate_index);
+        }
+        let active_idx = self.current_gate_index()?;
+        if gate_index != active_idx {
+            bail!(
+                "OUT_OF_ORDER_EDIT: Cannot edit Gate {} while active gate is {}.",
+                gate_index,
+                active_idx
+            );
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_proposed_edit(
         &mut self,
@@ -122,14 +144,7 @@ impl CorridorSession {
         diagnostics_errors: Vec<String>,
         acknowledge_blast_radius: bool,
     ) -> Result<()> {
-        let active_idx = self.current_gate_index()?;
-        if gate_index != active_idx {
-            bail!(
-                "OUT_OF_ORDER_EDIT: Cannot edit Gate {} while active gate is {}.",
-                gate_index,
-                active_idx
-            );
-        }
+        self.validate_gate_edit(gate_index)?;
 
         let diagnostics_clean = diagnostics_errors.is_empty();
         let chk = GateCheckpoint {
@@ -160,13 +175,24 @@ impl CorridorSession {
         Ok(())
     }
 
-    pub fn get_or_snapshot_file(&self, gate_index: usize, file_path: &str) -> (String, bool) {
+    pub fn get_or_snapshot_file(
+        &self,
+        gate_index: usize,
+        file_path: &str,
+    ) -> Result<(String, bool)> {
         let abs_path = self.workspace_root.join(file_path);
         let file_existed = abs_path.exists();
         let original_content = if let Some(existing) = self.checkpoints.get(&gate_index) {
             existing.original_content.clone()
         } else if file_existed {
-            std::fs::read_to_string(&abs_path).unwrap_or_default()
+            // The snapshot is the rollback source, so a failed read must error instead of masquerading as empty content.
+            std::fs::read_to_string(&abs_path).map_err(|e| {
+                anyhow!(
+                    "SNAPSHOT_READ_FAILED: Cannot read {} to snapshot its original content: {}",
+                    file_path,
+                    e
+                )
+            })?
         } else {
             String::new()
         };
@@ -175,7 +201,7 @@ impl CorridorSession {
             .get(&gate_index)
             .map(|c| c.file_existed_originally)
             .unwrap_or(file_existed);
-        (original_content, file_existed_originally)
+        Ok((original_content, file_existed_originally))
     }
 
     pub fn propose_gate_edit(
@@ -186,9 +212,12 @@ impl CorridorSession {
         post_contract_hash: &str,
         acknowledge_blast_radius: bool,
     ) -> Result<()> {
+        // Reject invalid gate order before any snapshot, directory creation or write.
+        self.validate_gate_edit(gate_index)?;
+
         let abs_path = self.workspace_root.join(file_path);
         let (original_content, file_existed_originally) =
-            self.get_or_snapshot_file(gate_index, file_path);
+            self.get_or_snapshot_file(gate_index, file_path)?;
 
         let pre_hash = self
             .checkpoints
@@ -213,11 +242,17 @@ impl CorridorSession {
         )
     }
 
-    /// The Enforcement Barrier: Verifies diagnostics and checks if a contract mutation
-    /// requires dynamic injection of external blast-radius dependents. Appended
-    /// dependents are resolved against `graph`; one that cannot be resolved stops
-    /// advancement instead of entering the plan with synthetic safe metadata.
-    pub fn advance_gate(&mut self, graph: &CodebaseGraph) -> Result<SessionPhase> {
+    /// Advances a gate when graph-backed expansion is not needed.
+    pub fn advance_gate(&mut self) -> Result<SessionPhase> {
+        self.advance_gate_internal(None)
+    }
+
+    /// Advances a gate using exact graph identities for any newly required dependents.
+    pub fn advance_gate_with_graph(&mut self, graph: &CodebaseGraph) -> Result<SessionPhase> {
+        self.advance_gate_internal(Some(graph))
+    }
+
+    fn advance_gate_internal(&mut self, graph: Option<&CodebaseGraph>) -> Result<SessionPhase> {
         let idx = self.current_gate_index()?;
         if let SessionPhase::BlockedAtGate { reason, .. } = &self.phase {
             bail!("GATE_BLOCKED: Cannot advance Gate {}: {}", idx, reason);
@@ -257,6 +292,9 @@ impl CorridorSession {
 
             // Dynamically expand corridor if blast radius was acknowledged
             if contract_mutated && !external_deps.is_empty() && chk.blast_radius_acknowledged {
+                let graph = graph.ok_or_else(|| anyhow!(
+                    "GRAPH_REQUIRED_FOR_EXPANSION: a current graph is required to append dependent gates"
+                ))?;
                 // Resolve every acknowledged dependent against the graph before
                 // mutating the plan, so an unresolvable one stops advancement
                 // instead of becoming a synthetic safe-internal gate.
@@ -277,7 +315,7 @@ impl CorridorSession {
                     if plan_symbols.contains(&ext.symbol_id) {
                         continue;
                     }
-                    let node_idx = graph.resolve_symbol(&ext.symbol_id).ok_or_else(|| {
+                    let node_idx = graph.get_node_index(&ext.symbol_id).ok_or_else(|| {
                         anyhow!(
                             "UNRESOLVED_BLAST_RADIUS: Gate {} acknowledged external dependent \
                             '{}' cannot be resolved against the current graph; refusing to \
@@ -338,8 +376,19 @@ impl CorridorSession {
             let abs_path = self.workspace_root.join(&chk.file_path);
             if chk.file_existed_originally {
                 std::fs::write(&abs_path, &chk.original_content)?;
-            } else if abs_path.exists() {
-                let _ = std::fs::remove_file(&abs_path);
+            } else {
+                match std::fs::remove_file(&abs_path) {
+                    Ok(()) => {}
+                    // Already absent is the state rollback restores, not a failure.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => bail!(
+                        "ROLLBACK_REMOVAL_FAILED: Could not remove newly created file {} \
+                        while rolling back to gate {}: {}. Checkpoint retained for retry.",
+                        chk.file_path,
+                        target_gate,
+                        e
+                    ),
+                }
             }
             restored_files.push((abs_path, chk.file_path.clone()));
             self.checkpoints.remove(&k);
