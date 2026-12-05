@@ -556,6 +556,73 @@ fn test_mcp_artifact_export_and_enrichment() {
 }
 
 #[test]
+fn test_mcp_grep_regex_and_literal_modes() {
+    let guard = TempDirGuard::new("flowrail_mcp_grep_modes");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    fs::write(
+        temp_dir.join("src/sample.ts"),
+        "alpha foo omega\nbeta bar gamma\nliteral foo|bar line\n",
+    )
+    .unwrap();
+
+    let graph = CodebaseGraph::new();
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
+
+    // Regex mode: alternation matches every line containing foo or bar.
+    let regex_res = engine
+        .dispatch_tool(
+            "corridor_grep",
+            &json!({
+                "query": "foo|bar",
+                "scope": "workspace",
+                "mode": "regex"
+            }),
+        )
+        .unwrap();
+    let regex_json: Value = serde_json::from_str(&regex_res).unwrap();
+    assert_eq!(regex_json["total_matches"], 3);
+    assert_eq!(regex_json["mode"], "regex");
+
+    // Default literal mode: only the line with the exact pipe text matches.
+    let literal_res = engine
+        .dispatch_tool(
+            "corridor_grep",
+            &json!({
+                "query": "foo|bar",
+                "scope": "workspace"
+            }),
+        )
+        .unwrap();
+    let literal_json: Value = serde_json::from_str(&literal_res).unwrap();
+    assert_eq!(literal_json["total_matches"], 1);
+    assert_eq!(literal_json["mode"], "literal");
+
+    // Malformed regex surfaces an actionable error instead of silent literal fallback.
+    let bad_regex = engine.dispatch_tool(
+        "corridor_grep",
+        &json!({
+            "query": "foo(",
+            "scope": "workspace",
+            "mode": "regex"
+        }),
+    );
+    let err = bad_regex.expect_err("malformed regex must error");
+    assert!(format!("{err}").contains("Invalid regex"), "got: {err}");
+
+    // Unknown mode is rejected.
+    let bad_mode = engine.dispatch_tool(
+        "corridor_grep",
+        &json!({
+            "query": "foo",
+            "scope": "workspace",
+            "mode": "fuzzy"
+        }),
+    );
+    assert!(bad_mode.is_err());
+}
+
+#[test]
 fn test_mcp_borrowed_patterns_confidence_detail_level_and_def_first() {
     let temp_dir = std::env::temp_dir().join(format!(
         "flowrail_borrowed_test_{}",
