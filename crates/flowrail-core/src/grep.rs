@@ -47,6 +47,30 @@ impl CorridorGrep {
         workspace_root: &Path,
         files: &[PathBuf],
         query: &str,
+        definitions_only: bool,
+        case_sensitive: Option<bool>,
+        context_lines: usize,
+        max_matches: usize,
+        git_resolver: Option<&GitStatusResolver>,
+    ) -> Result<GrepReport> {
+        Self::search_with_mode(
+            workspace_root,
+            files,
+            query,
+            GrepMode::Literal,
+            definitions_only,
+            case_sensitive,
+            context_lines,
+            max_matches,
+            git_resolver,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_mode(
+        workspace_root: &Path,
+        files: &[PathBuf],
+        query: &str,
         mode: GrepMode,
         definitions_only: bool,
         case_sensitive: Option<bool>,
@@ -106,6 +130,10 @@ impl CorridorGrep {
                     let is_def = Self::is_definition_line(line);
                     if definitions_only && !is_def {
                         continue;
+                    }
+                    // The limit is global across files, so stop accepting once this hit would exceed the remaining budget.
+                    if total_matches + matching_indices.len() >= max_matches {
+                        break;
                     }
                     matching_indices.push((idx, is_def));
                 }
