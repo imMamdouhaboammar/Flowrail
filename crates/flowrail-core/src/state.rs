@@ -4,6 +4,7 @@ use anyhow::{Result, anyhow, bail};
 use petgraph::graph::NodeIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,11 +469,46 @@ impl CorridorSession {
     }
 
     pub fn save_to_disk(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        use std::fs::OpenOptions;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
         let serialized = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, serialized)?;
-        Ok(())
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        for _ in 0..16 {
+            let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = parent.join(format!(
+                ".flowrail-journal-{}-{sequence}.tmp",
+                std::process::id()
+            ));
+            let mut tmp_file = match options.open(&tmp_path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            };
+            let written = tmp_file
+                .write_all(serialized.as_bytes())
+                .and_then(|()| tmp_file.sync_all());
+            drop(tmp_file);
+            if let Err(err) = written.and_then(|()| std::fs::rename(&tmp_path, path)) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+            #[cfg(unix)]
+            std::fs::File::open(parent)?.sync_all()?;
+            return Ok(());
+        }
+        bail!("Cannot reserve a new checkpoint staging file")
     }
 }
