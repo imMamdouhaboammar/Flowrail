@@ -1,8 +1,9 @@
-use crate::graph::{NodeRole, SemanticNode};
-use crate::slicer::{BlastRadiusReport, CorridorGate, CorridorPlan, GateStatus, SliceIntent};
+use crate::graph::CodebaseGraph;
+use crate::slicer::{CorridorGate, CorridorPlan, CorridorSlicer, GateStatus, SliceIntent};
 use anyhow::{Result, anyhow, bail};
+use petgraph::graph::NodeIndex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +169,8 @@ impl CorridorSession {
                 reason: format!("TypeScript syntax/semantic errors:\n{}", err_summary),
             };
         } else {
+            // A clean re-proposal clears a previous Blocked status so phase and status agree.
+            self.plan.gates[gate_index].status = GateStatus::Unlocked;
             self.phase = SessionPhase::ActiveGate(gate_index);
         }
 
@@ -241,9 +244,17 @@ impl CorridorSession {
         )
     }
 
-    /// The Enforcement Barrier: Verifies diagnostics and checks if a contract mutation
-    /// requires dynamic injection of external blast-radius dependents.
+    /// Advances a gate when graph-backed expansion is not needed.
     pub fn advance_gate(&mut self) -> Result<SessionPhase> {
+        self.advance_gate_internal(None)
+    }
+
+    /// Advances a gate using exact graph identities for any newly required dependents.
+    pub fn advance_gate_with_graph(&mut self, graph: &CodebaseGraph) -> Result<SessionPhase> {
+        self.advance_gate_internal(Some(graph))
+    }
+
+    fn advance_gate_internal(&mut self, graph: Option<&CodebaseGraph>) -> Result<SessionPhase> {
         let idx = self.current_gate_index()?;
         if let SessionPhase::BlockedAtGate { reason, .. } = &self.phase {
             bail!("GATE_BLOCKED: Cannot advance Gate {}: {}", idx, reason);
@@ -321,36 +332,52 @@ impl CorridorSession {
 
             // Dynamically expand corridor if blast radius was acknowledged
             if contract_mutated && !external_deps.is_empty() && chk.blast_radius_acknowledged {
-                for ext in external_deps {
-                    let already_in_plan = self
-                        .plan
-                        .gates
-                        .iter()
-                        .any(|g| g.node.symbol_id == ext.symbol_id);
-                    if !already_in_plan {
-                        let new_gate_idx = self.plan.gates.len();
-                        self.plan.gates.push(CorridorGate {
-                            gate_index: new_gate_idx,
-                            status: GateStatus::Locked,
-                            node: SemanticNode {
-                                symbol_id: ext.symbol_id.clone(),
-                                display_name: ext.symbol_id.clone(),
-                                file_path: ext.file_path.clone(),
-                                byte_range: (0, 0),
-                                line_range: (
-                                    ext.call_site_line.saturating_sub(15),
-                                    ext.call_site_line + 25,
-                                ),
-                                role: NodeRole::BusinessLogic,
-                                signature_hash: String::new(),
-                                mutates_domain_state: false,
-                                is_exported: true,
-                            },
-                            upstream_contracts: vec![self.plan.gates[idx].node.symbol_id.clone()],
-                            downstream_in_corridor: Vec::new(),
-                            blast_radius: BlastRadiusReport::safe_internal(),
-                        });
+                let graph = graph.ok_or_else(|| anyhow!(
+                    "GRAPH_REQUIRED_FOR_EXPANSION: a current graph is required to append dependent gates"
+                ))?;
+                // Resolve every acknowledged dependent against the graph before
+                // mutating the plan, so an unresolvable one stops advancement
+                // instead of becoming a synthetic safe-internal gate.
+                let mut plan_symbols: HashSet<String> = self
+                    .plan
+                    .gates
+                    .iter()
+                    .map(|g| g.node.symbol_id.clone())
+                    .collect();
+                let mut plan_nodes: HashSet<NodeIndex> = self
+                    .plan
+                    .gates
+                    .iter()
+                    .filter_map(|g| graph.get_node_index(&g.node.symbol_id))
+                    .collect();
+                let mut new_nodes: Vec<NodeIndex> = Vec::new();
+                for ext in &external_deps {
+                    if plan_symbols.contains(&ext.symbol_id) {
+                        continue;
                     }
+                    let node_idx = graph.get_node_index(&ext.symbol_id).ok_or_else(|| {
+                        anyhow!(
+                            "UNRESOLVED_BLAST_RADIUS: Gate {} acknowledged external dependent \
+                            '{}' cannot be resolved against the current graph; refusing to \
+                            append a synthetic gate with safe-internal blast radius. \
+                            Rebuild the graph and retry advancement.",
+                            idx,
+                            ext.symbol_id
+                        )
+                    })?;
+                    if plan_symbols.insert(graph.graph[node_idx].symbol_id.clone()) {
+                        plan_nodes.insert(node_idx);
+                        new_nodes.push(node_idx);
+                    }
+                }
+                for node_idx in new_nodes {
+                    let gate = CorridorSlicer::gate_for_node(
+                        graph,
+                        node_idx,
+                        self.plan.gates.len(),
+                        &plan_nodes,
+                    );
+                    self.plan.gates.push(gate);
                 }
             }
         }
