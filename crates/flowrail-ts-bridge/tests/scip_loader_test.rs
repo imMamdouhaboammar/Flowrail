@@ -180,7 +180,9 @@ export function calculateC(): number { return 30; }
 // ---- Issue #57: SCIP occurrences must resolve by full (line, column) ranges ----
 
 use protobuf::{EnumOrUnknown, Message, MessageField};
-use scip::types::{Document, Index as ScipIndex, Metadata, Occurrence, SymbolRole, TextEncoding};
+use scip::types::{
+    Document, Index as ScipIndex, Metadata, Occurrence, PositionEncoding, SymbolRole, TextEncoding,
+};
 
 /// Converts a byte position in `source` to a SCIP (line, character) pair using
 /// the given column encoding (UTF-8 byte offsets or UTF-16 code units).
@@ -226,7 +228,7 @@ fn build_scip_graph(
     rel_path: &str,
     source: &str,
     occurrences: Vec<Occurrence>,
-    utf16: bool,
+    position_encoding: PositionEncoding,
 ) -> CodebaseGraph {
     let temp_dir = std::env::temp_dir().join(format!("{}_{}", dir_name, std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
@@ -235,14 +237,11 @@ fn build_scip_graph(
     fs::write(&file_path, source).unwrap();
 
     let mut metadata = Metadata::new();
-    metadata.text_document_encoding = EnumOrUnknown::new(if utf16 {
-        TextEncoding::UTF16
-    } else {
-        TextEncoding::UTF8
-    });
+    metadata.text_document_encoding = EnumOrUnknown::new(TextEncoding::UTF8);
     let mut doc = Document::new();
     doc.relative_path = rel_path.to_string();
     doc.occurrences = occurrences;
+    doc.position_encoding = EnumOrUnknown::new(position_encoding);
     let mut index = ScipIndex::new();
     index.metadata = MessageField::some(metadata);
     index.documents = vec![doc];
@@ -294,7 +293,7 @@ fn test_scip_same_line_definitions_keep_distinct_spans_and_edges() {
         "src/same-line.ts",
         source,
         occurrences,
-        false,
+        PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
     );
 
     let first = graph.get_node_by_symbol(sym_first).expect("first node");
@@ -329,7 +328,7 @@ fn test_scip_same_line_definitions_keep_distinct_spans_and_edges() {
 fn test_scip_same_line_definitions_utf16_columns() {
     // Non-ASCII text before the declarations: UTF-16 columns differ from byte
     // offsets, so byte-based matching would land inside the wrong span.
-    let source = "export const label = \"héllo → wörld\"; export function first(): number { return 1; } export function second(): number { return helper(); } export function helper(): number { return 42; }\n";
+    let source = &"export const label = \"{wide} hello\"; export function first(): number { return 1; } export function second(): number { return helper(); } export function helper(): number { return 42; }\n".replace("{wide}", &"👋".repeat(24));
     let sym_first = "scip-typescript npm flowrail-test 1.0.0 src/`utf16.ts`/first().";
     let sym_second = "scip-typescript npm flowrail-test 1.0.0 src/`utf16.ts`/second().";
     let sym_helper = "scip-typescript npm flowrail-test 1.0.0 src/`utf16.ts`/helper().";
@@ -351,7 +350,7 @@ fn test_scip_same_line_definitions_utf16_columns() {
         "src/utf16.ts",
         source,
         occurrences,
-        true,
+        PositionEncoding::UTF16CodeUnitOffsetFromLineStart,
     );
 
     let first = graph.get_node_by_symbol(sym_first).expect("first node");
@@ -396,7 +395,7 @@ fn test_scip_same_line_method_reference_belongs_to_method_not_class() {
         "src/worker.ts",
         source,
         occurrences,
-        false,
+        PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
     );
 
     let worker = graph.get_node_by_symbol(sym_worker).expect("Worker node");

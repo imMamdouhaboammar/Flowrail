@@ -7,7 +7,7 @@ use flowrail_core::graph::{
     CodebaseGraph, EdgeConfidence, EdgeKind, NodeRole, SemanticEdge, SemanticNode,
 };
 use protobuf::Message;
-use scip::types::{Index as ScipIndex, SymbolRole, TextEncoding};
+use scip::types::{Index as ScipIndex, PositionEncoding, SymbolRole, TextEncoding};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -33,54 +33,64 @@ impl ScipGraphBuilder {
         symbol.contains("().(") && symbol.ends_with(')')
     }
 
-    /// Converts a SCIP (line, character) position to a byte offset in `source_text`.
-    /// Columns follow the index's declared encoding: UTF-16 code units, or UTF-8
-    /// byte offsets when UTF-8/unspecified. Returns None for out-of-range or
-    /// malformed positions so callers can fall back to line-based matching.
-    fn position_to_byte_offset(
-        source_text: &str,
-        line: i32,
-        character: i32,
-        utf16: bool,
-    ) -> Option<usize> {
-        if line < 0 || character < 0 {
-            return None;
-        }
-        let mut line_start = 0usize;
-        for _ in 0..line {
-            line_start = source_text[line_start..].find('\n')? + line_start + 1;
-        }
-        let line_end = source_text[line_start..]
-            .find('\n')
-            .map(|i| line_start + i)
-            .unwrap_or(source_text.len());
-        let line_slice = &source_text[line_start..line_end];
-        let character = character as usize;
-        if utf16 {
-            let mut units = 0usize;
-            for (byte_idx, ch) in line_slice.char_indices() {
-                if units == character {
-                    return Some(line_start + byte_idx);
-                }
-                units += ch.len_utf16();
-                if units > character {
-                    return None;
-                }
-            }
-            if units == character {
-                return Some(line_end);
-            }
-            None
-        } else if character <= line_slice.len() && line_slice.is_char_boundary(character) {
-            Some(line_start + character)
-        } else {
-            None
-        }
+    fn line_starts(source_text: &str) -> Vec<usize> {
+        std::iter::once(0)
+            .chain(source_text.match_indices('\n').map(|(i, _)| i + 1))
+            .collect()
     }
 
-    /// Byte offset of a SCIP occurrence's range start, when it can be resolved.
-    fn occurrence_start_byte(source_text: &str, range: &[i32], utf16: bool) -> Option<usize> {
-        Self::position_to_byte_offset(source_text, *range.first()?, *range.get(1)?, utf16)
+    /// Converts a SCIP range start to a byte offset using the document's column encoding.
+    fn occurrence_start_byte(
+        source_text: &str,
+        lines: &[usize],
+        range: &[i32],
+        encoding: PositionEncoding,
+    ) -> Option<usize> {
+        let line = usize::try_from(*range.first()?).ok()?;
+        let character = usize::try_from(*range.get(1)?).ok()?;
+        let start = *lines.get(line)?;
+        let end = lines
+            .get(line + 1)
+            .map_or(source_text.len(), |next| next - 1);
+        let text = &source_text[start..end];
+        let relative = match encoding {
+            PositionEncoding::UTF16CodeUnitOffsetFromLineStart => {
+                let mut units = 0;
+                let mut result = None;
+                for (byte, ch) in text
+                    .char_indices()
+                    .chain(std::iter::once((text.len(), '\0')))
+                {
+                    if units == character {
+                        result = Some(byte);
+                        break;
+                    }
+                    units += ch.len_utf16();
+                    if units > character {
+                        break;
+                    }
+                }
+                result?
+            }
+            PositionEncoding::UTF32CodeUnitOffsetFromLineStart => text
+                .char_indices()
+                .map(|(byte, _)| byte)
+                .chain(std::iter::once(text.len()))
+                .nth(character)?,
+            _ => text.is_char_boundary(character).then_some(character)?,
+        };
+        Some(start + relative)
+    }
+
+    fn position_encoding(document: PositionEncoding, legacy_utf16: bool) -> PositionEncoding {
+        if document != PositionEncoding::UnspecifiedPositionEncoding {
+            return document;
+        }
+        if legacy_utf16 {
+            PositionEncoding::UTF16CodeUnitOffsetFromLineStart
+        } else {
+            PositionEncoding::UTF8CodeUnitOffsetFromLineStart
+        }
     }
 
     /// Canonical graph identity for an extracted symbol. Static members get a
@@ -152,8 +162,8 @@ impl ScipGraphBuilder {
         let scip_index = ScipIndex::parse_from_bytes(&raw_bytes)
             .context("Failed to decode SCIP protobuf payload")?;
 
-        // SCIP columns follow the index's declared text encoding (UTF-8 when unspecified).
-        let utf16 = scip_index
+        // Older indexes did not declare document positions separately from text encoding.
+        let legacy_utf16 = scip_index
             .metadata
             .text_document_encoding
             .enum_value_or_default()
@@ -167,6 +177,11 @@ impl ScipGraphBuilder {
             let rel_path = doc.relative_path.clone();
             let abs_path = workspace_root.join(&rel_path);
             let source_text = fs::read_to_string(&abs_path).unwrap_or_default();
+            let lines = Self::line_starts(&source_text);
+            let encoding = Self::position_encoding(
+                doc.position_encoding.enum_value_or_default(),
+                legacy_utf16,
+            );
             let ast_symbols =
                 TsAstSlicer::analyze_file(&abs_path, &source_text).unwrap_or_default();
 
@@ -182,7 +197,8 @@ impl ScipGraphBuilder {
                 let start_line = occ.range.first().copied().unwrap_or(0) as usize + 1;
                 // Full-range matching first: line-only matching cannot distinguish
                 // declarations that share a line, so resolve by byte span when possible.
-                let occ_byte = Self::occurrence_start_byte(&source_text, &occ.range, utf16);
+                let occ_byte =
+                    Self::occurrence_start_byte(&source_text, &lines, &occ.range, encoding);
                 let occ_name = Self::short_display_name(&occ.symbol);
                 let matched_ast = occ_byte
                     .and_then(|byte| {
@@ -265,6 +281,11 @@ impl ScipGraphBuilder {
                 None => continue,
             };
             let source_text = fs::read_to_string(workspace_root.join(rel_path)).unwrap_or_default();
+            let lines = Self::line_starts(&source_text);
+            let encoding = Self::position_encoding(
+                doc.position_encoding.enum_value_or_default(),
+                legacy_utf16,
+            );
 
             for occ in &doc.occurrences {
                 let is_definition = (occ.symbol_roles & (SymbolRole::Definition as i32)) != 0;
@@ -279,7 +300,8 @@ impl ScipGraphBuilder {
                 let ref_line = occ.range.first().copied().unwrap_or(0) as usize + 1;
                 // Byte-span owner matching first (same-line callers are otherwise
                 // indistinguishable); line-based matching remains the fallback.
-                let ref_byte = Self::occurrence_start_byte(&source_text, &occ.range, utf16);
+                let ref_byte =
+                    Self::occurrence_start_byte(&source_text, &lines, &occ.range, encoding);
                 let owner = ref_byte
                     .and_then(|byte| {
                         owners
