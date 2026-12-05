@@ -315,6 +315,127 @@ fn test_rollback_newly_created_file_deletes_file() {
 }
 
 #[test]
+fn test_propose_edit_checkpoint_failure_aborts_without_disk_mutation() {
+    let guard = TempDirGuard::new("flowrail_mcp_checkpoint_failure");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src/checkout")).unwrap();
+
+    let file_path = "src/checkout/checkout.controller.ts";
+    let abs_path = temp_dir.join(file_path);
+    let original_code = r#"export class CheckoutController {
+    processCheckout(): void {
+        console.log("processing");
+    }
+}
+"#;
+    fs::write(&abs_path, original_code).unwrap();
+
+    let mut graph = CodebaseGraph::new();
+    let symbol_id = format!("{}#CheckoutController.processCheckout", file_path);
+    graph.upsert_node(SemanticNode {
+        symbol_id: symbol_id.clone(),
+        display_name: "CheckoutController.processCheckout".to_string(),
+        file_path: file_path.to_string(),
+        byte_range: (0, 100),
+        line_range: (1, 5),
+        role: NodeRole::EntryGate,
+        signature_hash: "hash_init".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    });
+
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({
+                "entry_symbol": symbol_id,
+                "intent": "READ_FLOW"
+            }),
+        )
+        .unwrap();
+
+    // Block journal persistence: the state file path is occupied by a directory.
+    let state_file = temp_dir.join(".corridor/active_session.json");
+    let _ = fs::remove_file(&state_file);
+    fs::create_dir_all(&state_file).unwrap();
+
+    let proposed_code = r#"export class CheckoutController {
+    processCheckout(): void {
+        console.log("processing with flowrail");
+    }
+}
+"#;
+    let res = engine.dispatch_tool(
+        "corridor_propose_edit",
+        &json!({
+            "gate_index": 0,
+            "new_file_content": proposed_code
+        }),
+    );
+
+    assert!(
+        res.is_err(),
+        "Propose edit must fail when its rollback checkpoint cannot be persisted"
+    );
+    let err_str = res.err().unwrap().to_string();
+    assert!(
+        err_str.contains("CHECKPOINT_PERSISTENCE_FAILED"),
+        "Error must cite CHECKPOINT_PERSISTENCE_FAILED: {}",
+        err_str
+    );
+
+    assert!(
+        engine.session.as_ref().unwrap().checkpoints.is_empty(),
+        "a rejected proposal must not publish in-memory verification evidence"
+    );
+    assert_eq!(
+        engine
+            .session
+            .as_ref()
+            .unwrap()
+            .current_gate_index()
+            .unwrap(),
+        0
+    );
+
+    // The working tree must be untouched: no unjournaled mutation may leak to disk.
+    let content_on_disk = fs::read_to_string(&abs_path).unwrap();
+    assert_eq!(
+        content_on_disk, original_code,
+        "File on disk must NOT be overwritten when checkpoint persistence fails"
+    );
+
+    // Unblock persistence and retry: the identical edit succeeds deterministically.
+    fs::remove_dir_all(&state_file).unwrap();
+    let retry_res = engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": proposed_code
+            }),
+        )
+        .unwrap();
+    assert!(retry_res.contains("diagnostics_clean\": true"));
+    assert_eq!(fs::read_to_string(&abs_path).unwrap(), proposed_code);
+
+    // The durable journal now holds the checkpoint with the original bytes,
+    // so a restart can recover the pre-edit state.
+    let journal: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(
+        journal["checkpoints"]["0"]["original_content"],
+        json!(original_code),
+        "Persisted checkpoint must preserve the original content"
+    );
+    assert_eq!(
+        journal["checkpoints"]["0"]["file_path"],
+        json!(file_path),
+        "Persisted checkpoint must name the mutated file"
+    );
+}
+
+#[test]
 fn test_propose_edit_unreadable_original_rejects_and_preserves_bytes() {
     let guard = TempDirGuard::new("flowrail_mcp_unreadable");
     let temp_dir = guard.path().to_path_buf();
@@ -1038,31 +1159,25 @@ fn test_advance_rejects_verdict_when_file_changed_externally() {
 }
 
 #[test]
-fn test_propose_edit_checkpoint_failure_aborts_without_disk_mutation() {
-    let guard = TempDirGuard::new("flowrail_mcp_checkpoint_failure");
-    let temp_dir = guard.path().to_path_buf();
-    fs::create_dir_all(temp_dir.join("src/checkout")).unwrap();
+fn test_propose_edit_insertion_diff_round_trip_coordinates() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_mcp_insert_diff_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
 
-    let file_path = "src/checkout/checkout.controller.ts";
-    let abs_path = temp_dir.join(file_path);
-    let original_code = r#"export class CheckoutController {
-    processCheckout(): void {
-        console.log("processing");
-    }
-}
-"#;
-    fs::write(&abs_path, original_code).unwrap();
+    let original = "export function greet(name: string): string {\n    return name;\n}\n";
+    let target_file = temp_dir.join("src/greet.ts");
+    fs::write(&target_file, original).unwrap();
 
     let mut graph = CodebaseGraph::new();
-    let symbol_id = format!("{}#CheckoutController.processCheckout", file_path);
     graph.upsert_node(SemanticNode {
-        symbol_id: symbol_id.clone(),
-        display_name: "CheckoutController.processCheckout".to_string(),
-        file_path: file_path.to_string(),
-        byte_range: (0, 100),
-        line_range: (1, 5),
+        symbol_id: "src/greet.ts#greet".to_string(),
+        display_name: "greet".to_string(),
+        file_path: "src/greet.ts".to_string(),
+        byte_range: (0, original.len()),
+        line_range: (1, 3),
         role: NodeRole::EntryGate,
-        signature_hash: "hash_init".to_string(),
+        signature_hash: "h1".to_string(),
         mutates_domain_state: false,
         is_exported: true,
     });
@@ -1070,90 +1185,48 @@ fn test_propose_edit_checkpoint_failure_aborts_without_disk_mutation() {
     let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
     engine
         .dispatch_tool(
-            "corridor_open",
+            "flowrail_open",
             &json!({
-                "entry_symbol": symbol_id,
+                "entry_symbol": "src/greet.ts#greet",
                 "intent": "READ_FLOW"
             }),
         )
         .unwrap();
 
-    // Block journal persistence: the state file path is occupied by a directory.
-    let state_file = temp_dir.join(".corridor/active_session.json");
-    let _ = fs::remove_file(&state_file);
-    fs::create_dir_all(&state_file).unwrap();
+    // Pure insertion of one line after original line 1.
+    let proposed = "export function greet(name: string): string {\n    const prefix = \"hi\";\n    return name;\n}\n";
+    let args = json!({
+        "gate_index": 0,
+        "new_file_content": proposed
+    });
 
-    let proposed_code = r#"export class CheckoutController {
-    processCheckout(): void {
-        console.log("processing with flowrail");
-    }
-}
-"#;
-    let res = engine.dispatch_tool(
-        "corridor_propose_edit",
-        &json!({
-            "gate_index": 0,
-            "new_file_content": proposed_code
-        }),
-    );
-
-    assert!(
-        res.is_err(),
-        "Propose edit must fail when its rollback checkpoint cannot be persisted"
-    );
-    let err_str = res.err().unwrap().to_string();
-    assert!(
-        err_str.contains("CHECKPOINT_PERSISTENCE_FAILED"),
-        "Error must cite CHECKPOINT_PERSISTENCE_FAILED: {}",
-        err_str
-    );
-
-    assert!(
-        engine.session.as_ref().unwrap().checkpoints.is_empty(),
-        "a rejected proposal must not publish in-memory verification evidence"
-    );
-    assert_eq!(
-        engine
-            .session
-            .as_ref()
-            .unwrap()
-            .current_gate_index()
-            .unwrap(),
-        0
-    );
-
-    // The working tree must be untouched: no unjournaled mutation may leak to disk.
-    let content_on_disk = fs::read_to_string(&abs_path).unwrap();
-    assert_eq!(
-        content_on_disk, original_code,
-        "File on disk must NOT be overwritten when checkpoint persistence fails"
-    );
-
-    // Unblock persistence and retry: the identical edit succeeds deterministically.
-    fs::remove_dir_all(&state_file).unwrap();
-    let retry_res = engine
-        .dispatch_tool(
-            "corridor_propose_edit",
-            &json!({
-                "gate_index": 0,
-                "new_file_content": proposed_code
-            }),
-        )
+    let mut dry_args = args.clone();
+    dry_args["dry_run"] = json!(true);
+    let dry_res = engine
+        .dispatch_tool("flowrail_propose_edit", &dry_args)
         .unwrap();
-    assert!(retry_res.contains("diagnostics_clean\": true"));
-    assert_eq!(fs::read_to_string(&abs_path).unwrap(), proposed_code);
+    let dry_json: Value = serde_json::from_str(&dry_res).unwrap();
+    let dry_diff = dry_json["diff"].as_str().unwrap();
+    assert!(
+        dry_diff.contains("@@ -1,0 +2,1 @@"),
+        "pure insertion must encode the preceding-line count as the old start\ndiff:\n{dry_diff}"
+    );
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        original,
+        "dry_run must not write to disk"
+    );
 
-    // The durable journal now holds the checkpoint with the original bytes,
-    // so a restart can recover the pre-edit state.
-    let journal: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    let apply_res = engine
+        .dispatch_tool("flowrail_propose_edit", &args)
+        .unwrap();
+    let apply_json: Value = serde_json::from_str(&apply_res).unwrap();
     assert_eq!(
-        journal["checkpoints"]["0"]["original_content"],
-        json!(original_code),
-        "Persisted checkpoint must preserve the original content"
+        apply_json["diff"].as_str().unwrap(),
+        dry_diff,
+        "dry-run and applied edits must return the same diff for identical input"
     );
-    assert_eq!(
-        journal["checkpoints"]["0"]["file_path"],
-        json!(file_path),
-        "Persisted checkpoint must name the mutated file"
-    );
+    assert_eq!(fs::read_to_string(&target_file).unwrap(), proposed);
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }

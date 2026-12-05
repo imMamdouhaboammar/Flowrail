@@ -317,6 +317,73 @@ fn two_gate_session(temp_dir: &std::path::Path) -> CorridorSession {
 }
 
 #[test]
+fn test_save_to_disk_uses_private_staging_and_preserves_unrelated_files() {
+    let guard = TempDirGuard::new("flowrail_state_atomic_save");
+    let temp_dir = guard.path().to_path_buf();
+
+    let gate0 = CorridorGate {
+        gate_index: 0,
+        status: GateStatus::Unlocked,
+        node: SemanticNode {
+            symbol_id: "src/app.ts#main".to_string(),
+            display_name: "main".to_string(),
+            file_path: "src/app.ts".to_string(),
+            byte_range: (0, 10),
+            line_range: (1, 2),
+            role: NodeRole::EntryGate,
+            signature_hash: "hash_orig".to_string(),
+            mutates_domain_state: false,
+            is_exported: true,
+        },
+        upstream_contracts: Vec::new(),
+        downstream_in_corridor: Vec::new(),
+        blast_radius: BlastRadiusReport::safe_internal(),
+    };
+    let plan = CorridorPlan {
+        corridor_id: "cor_atomic_save".to_string(),
+        intent: SliceIntent::MutateContract,
+        entry_gate_symbol: "src/app.ts#main".to_string(),
+        target_mutation_symbol: None,
+        gates: vec![gate0],
+        pruned_nodes: Vec::new(),
+    };
+    let session = CorridorSession::new(plan, temp_dir.clone());
+
+    let journal = temp_dir.join(".corridor/active_session.json");
+    session.save_to_disk(&journal).unwrap();
+    let good_bytes = fs::read(&journal).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(std::str::from_utf8(&good_bytes).unwrap()).unwrap();
+    assert_eq!(parsed["plan"]["corridor_id"], "cor_atomic_save");
+
+    // A leftover staging name from an older version must neither be reused nor removed.
+    let old_staging = journal.with_extension("json.tmp");
+    fs::create_dir_all(&old_staging).unwrap();
+    session.save_to_disk(&journal).unwrap();
+    assert!(old_staging.is_dir());
+    assert!(
+        fs::read_dir(journal.parent().unwrap())
+            .unwrap()
+            .all(|file| {
+                !file
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".flowrail-journal-")
+            })
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&journal).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert_eq!(fs::read(&journal).unwrap(), good_bytes);
+}
+
+#[test]
 fn test_propose_gate_edit_out_of_order_rejected_before_any_write() {
     let guard = TempDirGuard::new("flowrail_state_out_of_order");
     let temp_dir = guard.path().to_path_buf();
@@ -500,21 +567,17 @@ fn test_rollback_new_file_already_absent_is_idempotent() {
     assert!(!session.checkpoints.contains_key(&0));
 }
 
-#[test]
-fn test_save_to_disk_uses_private_staging_and_preserves_unrelated_files() {
-    let guard = TempDirGuard::new("flowrail_state_atomic_save");
-    let temp_dir = guard.path().to_path_buf();
-
-    let gate0 = CorridorGate {
-        gate_index: 0,
-        status: GateStatus::Unlocked,
+fn make_gate(gate_index: usize, status: GateStatus, file_path: &str) -> CorridorGate {
+    CorridorGate {
+        gate_index,
+        status,
         node: SemanticNode {
-            symbol_id: "src/app.ts#main".to_string(),
-            display_name: "main".to_string(),
-            file_path: "src/app.ts".to_string(),
+            symbol_id: format!("{}#Sym{}", file_path, gate_index),
+            display_name: format!("Sym{}", gate_index),
+            file_path: file_path.to_string(),
             byte_range: (0, 10),
             line_range: (1, 2),
-            role: NodeRole::EntryGate,
+            role: NodeRole::BusinessLogic,
             signature_hash: "hash_orig".to_string(),
             mutates_domain_state: false,
             is_exported: true,
@@ -522,47 +585,95 @@ fn test_save_to_disk_uses_private_staging_and_preserves_unrelated_files() {
         upstream_contracts: Vec::new(),
         downstream_in_corridor: Vec::new(),
         blast_radius: BlastRadiusReport::safe_internal(),
-    };
+    }
+}
+
+#[test]
+fn test_blocked_gate_status_resets_on_corrected_proposal() {
+    let guard = TempDirGuard::new("flowrail_state_blocked_test");
+    let temp_dir = guard.path().to_path_buf();
+
     let plan = CorridorPlan {
-        corridor_id: "cor_atomic_save".to_string(),
+        corridor_id: "cor_test_blocked".to_string(),
         intent: SliceIntent::MutateContract,
-        entry_gate_symbol: "src/app.ts#main".to_string(),
+        entry_gate_symbol: "entry".to_string(),
         target_mutation_symbol: None,
-        gates: vec![gate0],
+        gates: vec![
+            make_gate(0, GateStatus::Unlocked, "src/a.ts"),
+            make_gate(1, GateStatus::Locked, "src/b.ts"),
+        ],
         pruned_nodes: Vec::new(),
     };
-    let session = CorridorSession::new(plan, temp_dir.clone());
 
-    let journal = temp_dir.join(".corridor/active_session.json");
-    session.save_to_disk(&journal).unwrap();
-    let good_bytes = fs::read(&journal).unwrap();
-    let parsed: serde_json::Value =
-        serde_json::from_str(std::str::from_utf8(&good_bytes).unwrap()).unwrap();
-    assert_eq!(parsed["plan"]["corridor_id"], "cor_atomic_save");
+    let mut session = CorridorSession::new(plan, temp_dir);
+    assert_eq!(session.phase, SessionPhase::ActiveGate(0));
 
-    // A leftover staging name from an older version must neither be reused nor removed.
-    let old_staging = journal.with_extension("json.tmp");
-    fs::create_dir_all(&old_staging).unwrap();
-    session.save_to_disk(&journal).unwrap();
-    assert!(old_staging.is_dir());
+    // 1. Syntax-invalid proposal blocks the gate
+    session
+        .record_proposed_edit(
+            0,
+            "original".to_string(),
+            true,
+            "broken (".to_string(),
+            "hash_orig".to_string(),
+            "hash_orig".to_string(),
+            vec!["TS1005: ')' expected.".to_string()],
+            false,
+        )
+        .expect("Recording a failing proposal should succeed");
+    assert_eq!(session.plan.gates[0].status, GateStatus::Blocked);
+    assert!(matches!(
+        session.phase,
+        SessionPhase::BlockedAtGate { gate_index: 0, .. }
+    ));
     assert!(
-        fs::read_dir(journal.parent().unwrap())
-            .unwrap()
-            .all(|file| {
-                !file
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".flowrail-journal-")
-            })
+        session.advance_gate().is_err(),
+        "A blocked gate must not advance"
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&journal).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-    assert_eq!(fs::read(&journal).unwrap(), good_bytes);
+
+    // 2. Corrected proposal on the same gate clears Blocked without advancing first
+    session
+        .record_proposed_edit(
+            0,
+            "original".to_string(),
+            true,
+            "fixed();".to_string(),
+            "hash_orig".to_string(),
+            "hash_orig".to_string(),
+            Vec::new(),
+            false,
+        )
+        .expect("Recording a corrected proposal should succeed");
+    assert_eq!(
+        session.plan.gates[0].status,
+        GateStatus::Unlocked,
+        "Successful correction must clear the Blocked status"
+    );
+    assert_eq!(session.phase, SessionPhase::ActiveGate(0));
+    assert_eq!(
+        session.plan.gates[1].status,
+        GateStatus::Locked,
+        "Unrelated gates must stay untouched"
+    );
+
+    // 3. The corrected gate can now advance
+    let phase = session.advance_gate().expect("Corrected gate must advance");
+    assert_eq!(phase, SessionPhase::ActiveGate(1));
+    assert_eq!(session.plan.gates[0].status, GateStatus::Verified);
+
+    // 4. A failing proposal on the new active gate blocks it again
+    session
+        .record_proposed_edit(
+            1,
+            "original".to_string(),
+            true,
+            "broken (".to_string(),
+            "hash_orig".to_string(),
+            "hash_orig".to_string(),
+            vec!["TS1005: ')' expected.".to_string()],
+            false,
+        )
+        .expect("Recording a failing proposal should succeed");
+    assert_eq!(session.plan.gates[1].status, GateStatus::Blocked);
+    assert!(session.advance_gate().is_err());
 }
