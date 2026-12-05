@@ -996,7 +996,7 @@ impl CorridorMcpEngine {
             }
         }
 
-        let new_phase = session.advance_gate()?;
+        let new_phase = session.advance_gate_with_graph(&self.graph)?;
         let state_file = self.workspace_root.join(".corridor/active_session.json");
         let _ = session.save_to_disk(&state_file);
 

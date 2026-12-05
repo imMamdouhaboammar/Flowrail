@@ -94,29 +94,38 @@ impl CorridorGrep {
             GrepMode::Literal => anyhow::anyhow!("Failed to compile search pattern: {e}"),
         })?;
 
+        // Canonical path order before limiting, so the selected subset never depends on caller order.
+        let mut ordered: Vec<(PathBuf, PathBuf)> = files
+            .iter()
+            .map(|file_path| {
+                let full_path = if file_path.is_absolute() {
+                    file_path.clone()
+                } else {
+                    workspace_root.join(file_path)
+                };
+                let rel_path = match full_path.strip_prefix(workspace_root) {
+                    Ok(p) => p.to_path_buf(),
+                    Err(_) => file_path.clone(),
+                };
+                (rel_path, full_path)
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+        ordered.dedup_by(|a, b| a.0 == b.0);
+
         let mut file_results = Vec::new();
         let mut total_matches = 0;
 
-        for file_path in files {
+        for (rel_path, full_path) in &ordered {
             if total_matches >= max_matches {
                 break;
             }
 
-            let full_path = if file_path.is_absolute() {
-                file_path.clone()
-            } else {
-                workspace_root.join(file_path)
-            };
-
-            let content = match fs::read_to_string(&full_path) {
+            let content = match fs::read_to_string(full_path) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-
-            let rel_path = match full_path.strip_prefix(workspace_root) {
-                Ok(p) => p.to_string_lossy().to_string(),
-                Err(_) => file_path.to_string_lossy().to_string(),
-            };
+            let rel_path = rel_path.to_string_lossy().into_owned();
 
             let git_status = git_resolver
                 .map(|r| r.get_file_status(&rel_path))

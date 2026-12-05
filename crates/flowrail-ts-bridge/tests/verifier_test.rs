@@ -237,6 +237,8 @@ fn test_verifier_syntax_failure_skips_typecheck() {
 
 #[test]
 fn test_verifier_full_typecheck_compiles_proposed_bytes_and_restores_disk() {
+    // Compiler discovery can spawn npm; serialize that with fake executable creation.
+    let _guard = FAKE_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(ts_dir) = locate_typescript() else {
         eprintln!(
             "SKIP: no real TypeScript install found (ecommerce fixture deps, \
