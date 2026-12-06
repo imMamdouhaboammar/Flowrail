@@ -12,6 +12,12 @@ pub enum GrepScope {
     Corridor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GrepMode {
+    Literal,
+    Regex,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrepHitLine {
     pub line_number: usize,
@@ -47,38 +53,79 @@ impl CorridorGrep {
         max_matches: usize,
         git_resolver: Option<&GitStatusResolver>,
     ) -> Result<GrepReport> {
+        Self::search_with_mode(
+            workspace_root,
+            files,
+            query,
+            GrepMode::Literal,
+            definitions_only,
+            case_sensitive,
+            context_lines,
+            max_matches,
+            git_resolver,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_mode(
+        workspace_root: &Path,
+        files: &[PathBuf],
+        query: &str,
+        mode: GrepMode,
+        definitions_only: bool,
+        case_sensitive: Option<bool>,
+        context_lines: usize,
+        max_matches: usize,
+        git_resolver: Option<&GitStatusResolver>,
+    ) -> Result<GrepReport> {
         let is_case_sens =
             case_sensitive.unwrap_or_else(|| query.chars().any(|c| c.is_uppercase()));
-        let pattern_str = if is_case_sens {
-            regex::escape(query)
-        } else {
-            format!("(?i){}", regex::escape(query))
+        // Literal mode escapes metacharacters so the query matches as exact text; regex mode compiles the query as-is.
+        let pattern_str = match (mode, is_case_sens) {
+            (GrepMode::Literal, true) => regex::escape(query),
+            (GrepMode::Literal, false) => format!("(?i){}", regex::escape(query)),
+            (GrepMode::Regex, true) => query.to_string(),
+            (GrepMode::Regex, false) => format!("(?i){}", query),
         };
-        let re = Regex::new(&pattern_str)?;
+        let re = Regex::new(&pattern_str).map_err(|e| match mode {
+            GrepMode::Regex => anyhow::anyhow!(
+                "Invalid regex pattern '{query}': {e}. Fix the pattern or retry with mode 'literal'."
+            ),
+            GrepMode::Literal => anyhow::anyhow!("Failed to compile search pattern: {e}"),
+        })?;
+
+        // Canonical path order before limiting, so the selected subset never depends on caller order.
+        let mut ordered: Vec<(PathBuf, PathBuf)> = files
+            .iter()
+            .map(|file_path| {
+                let full_path = if file_path.is_absolute() {
+                    file_path.clone()
+                } else {
+                    workspace_root.join(file_path)
+                };
+                let rel_path = match full_path.strip_prefix(workspace_root) {
+                    Ok(p) => p.to_path_buf(),
+                    Err(_) => file_path.clone(),
+                };
+                (rel_path, full_path)
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+        ordered.dedup_by(|a, b| a.0 == b.0);
 
         let mut file_results = Vec::new();
         let mut total_matches = 0;
 
-        for file_path in files {
+        for (rel_path, full_path) in &ordered {
             if total_matches >= max_matches {
                 break;
             }
 
-            let full_path = if file_path.is_absolute() {
-                file_path.clone()
-            } else {
-                workspace_root.join(file_path)
-            };
-
-            let content = match fs::read_to_string(&full_path) {
+            let content = match fs::read_to_string(full_path) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-
-            let rel_path = match full_path.strip_prefix(workspace_root) {
-                Ok(p) => p.to_string_lossy().to_string(),
-                Err(_) => file_path.to_string_lossy().to_string(),
-            };
+            let rel_path = rel_path.to_string_lossy().into_owned();
 
             let git_status = git_resolver
                 .map(|r| r.get_file_status(&rel_path))
@@ -92,6 +139,10 @@ impl CorridorGrep {
                     let is_def = Self::is_definition_line(line);
                     if definitions_only && !is_def {
                         continue;
+                    }
+                    // The limit is global across files, so stop accepting once this hit would exceed the remaining budget.
+                    if total_matches + matching_indices.len() >= max_matches {
+                        break;
                     }
                     matching_indices.push((idx, is_def));
                 }

@@ -1,8 +1,10 @@
-use crate::graph::{NodeRole, SemanticNode};
-use crate::slicer::{BlastRadiusReport, CorridorGate, CorridorPlan, GateStatus};
+use crate::graph::CodebaseGraph;
+use crate::slicer::{CorridorGate, CorridorPlan, CorridorSlicer, GateStatus, SliceIntent};
 use anyhow::{Result, anyhow, bail};
+use petgraph::graph::NodeIndex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +68,12 @@ impl CorridorSession {
         }
     }
 
+    /// Checkpoints are the only rollback record for applied edits, so a session that
+    /// has not completed must not be replaced while any are still outstanding.
+    pub fn has_outstanding_checkpoints(&self) -> bool {
+        self.phase != SessionPhase::Completed && !self.checkpoints.is_empty()
+    }
+
     pub fn check_git_freshness(&self) -> GitFreshness {
         let current_commit = crate::git::GitStatusResolver::get_head_commit(&self.workspace_root);
         let is_stale = match (&self.built_at_commit, &current_commit) {
@@ -109,6 +117,22 @@ impl CorridorSession {
         Ok(gate)
     }
 
+    /// Shared gate-edit validation: the target gate must exist and be the active gate.
+    fn validate_gate_edit(&self, gate_index: usize) -> Result<()> {
+        if gate_index >= self.plan.gates.len() {
+            bail!("Gate index {} out of bounds", gate_index);
+        }
+        let active_idx = self.current_gate_index()?;
+        if gate_index != active_idx {
+            bail!(
+                "OUT_OF_ORDER_EDIT: Cannot edit Gate {} while active gate is {}.",
+                gate_index,
+                active_idx
+            );
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_proposed_edit(
         &mut self,
@@ -121,14 +145,7 @@ impl CorridorSession {
         diagnostics_errors: Vec<String>,
         acknowledge_blast_radius: bool,
     ) -> Result<()> {
-        let active_idx = self.current_gate_index()?;
-        if gate_index != active_idx {
-            bail!(
-                "OUT_OF_ORDER_EDIT: Cannot edit Gate {} while active gate is {}.",
-                gate_index,
-                active_idx
-            );
-        }
+        self.validate_gate_edit(gate_index)?;
 
         let diagnostics_clean = diagnostics_errors.is_empty();
         let chk = GateCheckpoint {
@@ -153,19 +170,32 @@ impl CorridorSession {
                 reason: format!("TypeScript syntax/semantic errors:\n{}", err_summary),
             };
         } else {
+            // A clean re-proposal clears a previous Blocked status so phase and status agree.
+            self.plan.gates[gate_index].status = GateStatus::Unlocked;
             self.phase = SessionPhase::ActiveGate(gate_index);
         }
 
         Ok(())
     }
 
-    pub fn get_or_snapshot_file(&self, gate_index: usize, file_path: &str) -> (String, bool) {
+    pub fn get_or_snapshot_file(
+        &self,
+        gate_index: usize,
+        file_path: &str,
+    ) -> Result<(String, bool)> {
         let abs_path = self.workspace_root.join(file_path);
         let file_existed = abs_path.exists();
         let original_content = if let Some(existing) = self.checkpoints.get(&gate_index) {
             existing.original_content.clone()
         } else if file_existed {
-            std::fs::read_to_string(&abs_path).unwrap_or_default()
+            // The snapshot is the rollback source, so a failed read must error instead of masquerading as empty content.
+            std::fs::read_to_string(&abs_path).map_err(|e| {
+                anyhow!(
+                    "SNAPSHOT_READ_FAILED: Cannot read {} to snapshot its original content: {}",
+                    file_path,
+                    e
+                )
+            })?
         } else {
             String::new()
         };
@@ -174,7 +204,7 @@ impl CorridorSession {
             .get(&gate_index)
             .map(|c| c.file_existed_originally)
             .unwrap_or(file_existed);
-        (original_content, file_existed_originally)
+        Ok((original_content, file_existed_originally))
     }
 
     pub fn propose_gate_edit(
@@ -185,9 +215,12 @@ impl CorridorSession {
         post_contract_hash: &str,
         acknowledge_blast_radius: bool,
     ) -> Result<()> {
+        // Reject invalid gate order before any snapshot, directory creation or write.
+        self.validate_gate_edit(gate_index)?;
+
         let abs_path = self.workspace_root.join(file_path);
         let (original_content, file_existed_originally) =
-            self.get_or_snapshot_file(gate_index, file_path);
+            self.get_or_snapshot_file(gate_index, file_path)?;
 
         let pre_hash = self
             .checkpoints
@@ -212,12 +245,58 @@ impl CorridorSession {
         )
     }
 
-    /// The Enforcement Barrier: Verifies diagnostics and checks if a contract mutation
-    /// requires dynamic injection of external blast-radius dependents.
+    /// Advances a gate when graph-backed expansion is not needed.
     pub fn advance_gate(&mut self) -> Result<SessionPhase> {
+        self.advance_gate_internal(None)
+    }
+
+    /// Advances a gate using exact graph identities for any newly required dependents.
+    pub fn advance_gate_with_graph(&mut self, graph: &CodebaseGraph) -> Result<SessionPhase> {
+        self.advance_gate_internal(Some(graph))
+    }
+
+    fn advance_gate_internal(&mut self, graph: Option<&CodebaseGraph>) -> Result<SessionPhase> {
         let idx = self.current_gate_index()?;
         if let SessionPhase::BlockedAtGate { reason, .. } = &self.phase {
             bail!("GATE_BLOCKED: Cannot advance Gate {}: {}", idx, reason);
+        }
+
+        if self.plan.intent == SliceIntent::MutateContract {
+            // Mutation gates advance only on verification evidence bound to the exact
+            // bytes on disk; a no-change proposal is the explicit validated no-op.
+            let chk = self.checkpoints.get(&idx).ok_or_else(|| {
+                anyhow!(
+                    "UNVERIFIED_MUTATION_GATE: Gate {} is in a mutation corridor but has no \
+                    verified proposal. Propose the gate's current content first \
+                    (an unchanged-content proposal counts as a verified no-op).",
+                    idx
+                )
+            })?;
+            let proposed = chk.proposed_content.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "UNVERIFIED_MUTATION_GATE: Gate {} has a checkpoint without a verified proposal.",
+                    idx
+                )
+            })?;
+            let current = std::fs::read_to_string(self.workspace_root.join(&chk.file_path))
+                .map_err(|e| {
+                    anyhow!(
+                        "STALE_VERIFICATION_EVIDENCE: Gate {} file {} cannot be read ({}); \
+                        re-propose its current content before advancing.",
+                        idx,
+                        chk.file_path,
+                        e
+                    )
+                })?;
+            if current != proposed {
+                bail!(
+                    "STALE_VERIFICATION_EVIDENCE: Gate {} file {} changed on disk after its \
+                    proposal was verified. Re-propose the current content so verification \
+                    covers the bytes being locked in.",
+                    idx,
+                    chk.file_path
+                );
+            }
         }
 
         if let Some(chk) = self.checkpoints.get(&idx) {
@@ -254,36 +333,52 @@ impl CorridorSession {
 
             // Dynamically expand corridor if blast radius was acknowledged
             if contract_mutated && !external_deps.is_empty() && chk.blast_radius_acknowledged {
-                for ext in external_deps {
-                    let already_in_plan = self
-                        .plan
-                        .gates
-                        .iter()
-                        .any(|g| g.node.symbol_id == ext.symbol_id);
-                    if !already_in_plan {
-                        let new_gate_idx = self.plan.gates.len();
-                        self.plan.gates.push(CorridorGate {
-                            gate_index: new_gate_idx,
-                            status: GateStatus::Locked,
-                            node: SemanticNode {
-                                symbol_id: ext.symbol_id.clone(),
-                                display_name: ext.symbol_id.clone(),
-                                file_path: ext.file_path.clone(),
-                                byte_range: (0, 0),
-                                line_range: (
-                                    ext.call_site_line.saturating_sub(15),
-                                    ext.call_site_line + 25,
-                                ),
-                                role: NodeRole::BusinessLogic,
-                                signature_hash: String::new(),
-                                mutates_domain_state: false,
-                                is_exported: true,
-                            },
-                            upstream_contracts: vec![self.plan.gates[idx].node.symbol_id.clone()],
-                            downstream_in_corridor: Vec::new(),
-                            blast_radius: BlastRadiusReport::safe_internal(),
-                        });
+                let graph = graph.ok_or_else(|| anyhow!(
+                    "GRAPH_REQUIRED_FOR_EXPANSION: a current graph is required to append dependent gates"
+                ))?;
+                // Resolve every acknowledged dependent against the graph before
+                // mutating the plan, so an unresolvable one stops advancement
+                // instead of becoming a synthetic safe-internal gate.
+                let mut plan_symbols: HashSet<String> = self
+                    .plan
+                    .gates
+                    .iter()
+                    .map(|g| g.node.symbol_id.clone())
+                    .collect();
+                let mut plan_nodes: HashSet<NodeIndex> = self
+                    .plan
+                    .gates
+                    .iter()
+                    .filter_map(|g| graph.get_node_index(&g.node.symbol_id))
+                    .collect();
+                let mut new_nodes: Vec<NodeIndex> = Vec::new();
+                for ext in &external_deps {
+                    if plan_symbols.contains(&ext.symbol_id) {
+                        continue;
                     }
+                    let node_idx = graph.get_node_index(&ext.symbol_id).ok_or_else(|| {
+                        anyhow!(
+                            "UNRESOLVED_BLAST_RADIUS: Gate {} acknowledged external dependent \
+                            '{}' cannot be resolved against the current graph; refusing to \
+                            append a synthetic gate with safe-internal blast radius. \
+                            Rebuild the graph and retry advancement.",
+                            idx,
+                            ext.symbol_id
+                        )
+                    })?;
+                    if plan_symbols.insert(graph.graph[node_idx].symbol_id.clone()) {
+                        plan_nodes.insert(node_idx);
+                        new_nodes.push(node_idx);
+                    }
+                }
+                for node_idx in new_nodes {
+                    let gate = CorridorSlicer::gate_for_node(
+                        graph,
+                        node_idx,
+                        self.plan.gates.len(),
+                        &plan_nodes,
+                    );
+                    self.plan.gates.push(gate);
                 }
             }
         }
@@ -306,6 +401,25 @@ impl CorridorSession {
             bail!("Invalid target gate index {} for rollback", target_gate);
         }
 
+        // Rollback only restores an already-reached gate; a forward target would
+        // mark gates Verified that were never proposed or verified.
+        let reached_gate = match &self.phase {
+            SessionPhase::ActiveGate(idx) => *idx,
+            SessionPhase::BlockedAtGate { gate_index, .. } => *gate_index,
+            SessionPhase::Completed => self.plan.gates.len() - 1,
+            SessionPhase::Idle => {
+                bail!("No active corridor session. Call corridor_open first.")
+            }
+        };
+        if target_gate > reached_gate {
+            bail!(
+                "FORWARD_ROLLBACK_REJECTED: Gate {} has not been reached yet (current gate is {}). \
+                Rollback can only restore an already-reached gate.",
+                target_gate,
+                reached_gate
+            );
+        }
+
         let mut restored_files = Vec::new();
         let mut indices_to_revert: Vec<usize> = self
             .checkpoints
@@ -322,8 +436,19 @@ impl CorridorSession {
             let abs_path = self.workspace_root.join(&chk.file_path);
             if chk.file_existed_originally {
                 std::fs::write(&abs_path, &chk.original_content)?;
-            } else if abs_path.exists() {
-                let _ = std::fs::remove_file(&abs_path);
+            } else {
+                match std::fs::remove_file(&abs_path) {
+                    Ok(()) => {}
+                    // Already absent is the state rollback restores, not a failure.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => bail!(
+                        "ROLLBACK_REMOVAL_FAILED: Could not remove newly created file {} \
+                        while rolling back to gate {}: {}. Checkpoint retained for retry.",
+                        chk.file_path,
+                        target_gate,
+                        e
+                    ),
+                }
             }
             restored_files.push((abs_path, chk.file_path.clone()));
             self.checkpoints.remove(&k);
@@ -344,11 +469,46 @@ impl CorridorSession {
     }
 
     pub fn save_to_disk(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        use std::fs::OpenOptions;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
         let serialized = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, serialized)?;
-        Ok(())
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        for _ in 0..16 {
+            let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = parent.join(format!(
+                ".flowrail-journal-{}-{sequence}.tmp",
+                std::process::id()
+            ));
+            let mut tmp_file = match options.open(&tmp_path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            };
+            let written = tmp_file
+                .write_all(serialized.as_bytes())
+                .and_then(|()| tmp_file.sync_all());
+            drop(tmp_file);
+            if let Err(err) = written.and_then(|()| std::fs::rename(&tmp_path, path)) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+            #[cfg(unix)]
+            std::fs::File::open(parent)?.sync_all()?;
+            return Ok(());
+        }
+        bail!("Cannot reserve a new checkpoint staging file")
     }
 }

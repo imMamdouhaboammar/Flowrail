@@ -3,7 +3,7 @@ use flowrail_core::artifact::{AiEnrichment, FlowrailArtifact};
 use flowrail_core::frecency::FrecencyStore;
 use flowrail_core::git::GitStatusResolver;
 use flowrail_core::graph::{CodebaseGraph, NodeRole, SemanticNode};
-use flowrail_core::grep::{CorridorGrep, GrepScope};
+use flowrail_core::grep::{CorridorGrep, GrepMode, GrepScope};
 use flowrail_core::pruning::PruningConfig;
 use flowrail_core::search::FuzzySearchEngine;
 use flowrail_core::slicer::{CorridorSlicer, GateStatus, SliceIntent};
@@ -212,7 +212,8 @@ impl CorridorMcpEngine {
                         "type": "object",
                         "required": ["query"],
                         "properties": {
-                            "query": { "type": "string", "description": "Search term or regex pattern" },
+                            "query": { "type": "string", "description": "Search term: exact literal text by default, or a regex pattern when mode is 'regex'" },
+                            "mode": { "type": "string", "enum": ["literal", "regex"], "default": "literal", "description": "'literal' matches the query as exact text; 'regex' compiles the query as a regular expression and errors on invalid patterns" },
                             "scope": { "type": "string", "enum": ["corridor", "workspace"], "default": "corridor", "description": "corridor restricts grep strictly to files in the active corridor session to prevent context pollution" },
                             "definitions_only": { "type": "boolean", "default": false, "description": "Restricts matches to declaration lines (export function, interface, class, type)" },
                             "case_sensitive": { "type": "boolean", "description": "Smart-case applies when omitted" },
@@ -228,7 +229,8 @@ impl CorridorMcpEngine {
                         "type": "object",
                         "required": ["query"],
                         "properties": {
-                            "query": { "type": "string", "description": "Search term or regex pattern" },
+                            "query": { "type": "string", "description": "Search term: exact literal text by default, or a regex pattern when mode is 'regex'" },
+                            "mode": { "type": "string", "enum": ["literal", "regex"], "default": "literal", "description": "'literal' matches the query as exact text; 'regex' compiles the query as a regular expression and errors on invalid patterns" },
                             "scope": { "type": "string", "enum": ["corridor", "workspace"], "default": "corridor" },
                             "definitions_only": { "type": "boolean", "default": false },
                             "case_sensitive": { "type": "boolean" },
@@ -595,6 +597,23 @@ impl CorridorMcpEngine {
             }
         };
 
+        let mode_str = match args.get("mode") {
+            None => "literal",
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| anyhow!("mode must be 'literal' or 'regex'"))?,
+        };
+        let mode = match mode_str {
+            "literal" => GrepMode::Literal,
+            "regex" => GrepMode::Regex,
+            _ => {
+                return Err(anyhow!(
+                    "Invalid mode '{}'. Use 'literal' or 'regex'",
+                    mode_str
+                ));
+            }
+        };
+
         let definitions_only = args
             .get("definitions_only")
             .and_then(|v| v.as_bool())
@@ -636,10 +655,11 @@ impl CorridorMcpEngine {
             }
         };
 
-        let report = CorridorGrep::search(
+        let report = CorridorGrep::search_with_mode(
             &self.workspace_root,
             &target_files,
             query,
+            mode,
             definitions_only,
             case_sensitive,
             context_lines,
@@ -651,6 +671,7 @@ impl CorridorMcpEngine {
 
         Ok(serde_json::to_string_pretty(&json!({
             "query": query,
+            "mode": mode_str,
             "scope": scope_str,
             "total_matches": report.total_matches,
             "files_matched": report.files.len(),
@@ -660,6 +681,17 @@ impl CorridorMcpEngine {
     }
 
     fn tool_open(&mut self, args: &Value) -> Result<String> {
+        if let Some(existing) = &self.session
+            && existing.has_outstanding_checkpoints()
+        {
+            return Err(anyhow!(
+                "ACTIVE_SESSION_CONFLICT: Corridor {} still has {} uncommitted checkpoint(s). \
+                Roll back or complete the active session before opening a new corridor.",
+                existing.plan.corridor_id,
+                existing.checkpoints.len()
+            ));
+        }
+
         let entry_symbol = args
             .get("entry_symbol")
             .and_then(|v| v.as_str())
@@ -695,8 +727,8 @@ impl CorridorMcpEngine {
             &config,
         )?;
 
-        // Record frecency access
-        self.frecency.record_access(entry_symbol);
+        // Record frecency under the resolved canonical ID; ranking never reads the raw caller string
+        self.frecency.record_access(&plan.entry_gate_symbol);
 
         let detail_level = args
             .get("detail_level")
@@ -910,9 +942,19 @@ impl CorridorMcpEngine {
             .collect();
         let abs_path = self.workspace_root.join(&rel_path);
         let (original_content, file_existed_originally) =
-            session.get_or_snapshot_file(gate_index, &rel_path);
-        let current_disk_content =
-            fs::read_to_string(&abs_path).unwrap_or_else(|_| original_content.clone());
+            session.get_or_snapshot_file(gate_index, &rel_path)?;
+        let current_disk_content = match fs::read_to_string(&abs_path) {
+            Ok(content) => content,
+            // Only a missing file has no disk content; any other read failure must stop the edit instead of silently editing the stale snapshot.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => original_content.clone(),
+            Err(e) => {
+                return Err(anyhow!(
+                    "SNAPSHOT_READ_FAILED: Cannot read {}: {}",
+                    rel_path,
+                    e
+                ));
+            }
+        };
 
         let new_content = if let Some(full) = args.get("new_file_content").and_then(|v| v.as_str())
         {
@@ -937,7 +979,7 @@ impl CorridorMcpEngine {
         let contract_diff =
             flowrail_core::contract::ContractHasher::diff_surfaces(&pre_contracts, &post_contracts);
 
-        let diagnostics = TsGateVerifier::verify_gate_edit(
+        let verification = TsGateVerifier::verify_gate_edit(
             &self.workspace_root,
             &rel_path,
             &new_content,
@@ -947,7 +989,10 @@ impl CorridorMcpEngine {
                 self.run_tsc_on_advance
             },
         )?;
-        let typecheck_ran = !dry_run && self.run_tsc_on_advance;
+        let diagnostics = verification.diagnostics;
+        let syntax_clean = verification.syntax_clean;
+        // Report what the compiler actually did, not what configuration requested.
+        let typecheck_ran = verification.typecheck_ran;
         let diagnostics_scope = if typecheck_ran {
             "syntax_and_tsc"
         } else {
@@ -975,7 +1020,7 @@ impl CorridorMcpEngine {
                 "impacted_callers": impacted_callers,
                 "pre_contract_hash": pre_hash,
                 "post_contract_hash": post_hash,
-                "syntax_clean": diagnostics.is_empty(),
+                "syntax_clean": syntax_clean,
                 "typecheck_ran": false,
                 "diagnostics_scope": "syntax_only",
                 "diagnostics_clean": diagnostics.is_empty(),
@@ -985,21 +1030,15 @@ impl CorridorMcpEngine {
             }))?);
         }
 
-        // Write proposed edit to working tree
-        if let Some(parent) = abs_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&abs_path, &new_content)?;
+        let gate_symbol_id = gate.node.symbol_id.clone();
 
-        // Record frecency and invalidate git cache
-        self.frecency.record_access(&rel_path);
-        self.git_resolver.invalidate();
-
-        session.record_proposed_edit(
+        // Persist the rollback checkpoint before mutating: success must imply a durable journal.
+        let mut staged_session = session.clone();
+        staged_session.record_proposed_edit(
             gate_index,
             original_content,
             file_existed_originally,
-            new_content,
+            new_content.clone(),
             pre_hash.clone(),
             post_hash.clone(),
             diagnostics.clone(),
@@ -1007,7 +1046,24 @@ impl CorridorMcpEngine {
         )?;
 
         let state_file = self.workspace_root.join(".corridor/active_session.json");
-        let _ = session.save_to_disk(&state_file);
+        staged_session.save_to_disk(&state_file).map_err(|e| {
+            anyhow!(
+                "CHECKPOINT_PERSISTENCE_FAILED: edit to {} was not applied because its rollback checkpoint could not be saved: {}",
+                rel_path,
+                e
+            )
+        })?;
+        *session = staged_session;
+
+        // Write proposed edit to working tree
+        if let Some(parent) = abs_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&abs_path, &new_content)?;
+
+        // Record frecency under the gate's canonical symbol ID and invalidate git cache
+        self.frecency.record_access(&gate_symbol_id);
+        self.git_resolver.invalidate();
 
         let artifact = FlowrailArtifact::from_session(session, Some(&self.git_resolver));
         let artifact_path = artifact.save_to_workspace(&self.workspace_root).ok();
@@ -1024,7 +1080,7 @@ impl CorridorMcpEngine {
             "impacted_callers": impacted_callers,
             "pre_contract_hash": pre_hash,
             "post_contract_hash": post_hash,
-            "syntax_clean": diagnostics.is_empty(),
+            "syntax_clean": syntax_clean,
             "typecheck_ran": typecheck_ran,
             "diagnostics_scope": diagnostics_scope,
             "diagnostics_clean": diagnostics.is_empty(),
@@ -1047,7 +1103,23 @@ impl CorridorMcpEngine {
             .as_mut()
             .ok_or_else(|| anyhow!("No active corridor session."))?;
 
-        let new_phase = session.advance_gate()?;
+        // A stored clean verdict covers only the exact bytes it was computed
+        // for; refuse to advance if the gate file changed on disk since.
+        if let Ok(idx) = session.current_gate_index()
+            && let Some(chk) = session.checkpoints.get(&idx)
+            && let Some(proposed) = &chk.proposed_content
+        {
+            let disk =
+                fs::read_to_string(self.workspace_root.join(&chk.file_path)).unwrap_or_default();
+            if disk != *proposed {
+                return Err(anyhow!(
+                    "STALE_VERDICT: {} changed on disk after its verification verdict was recorded. Re-run corridor_propose_edit so the current bytes are verified before advancing.",
+                    chk.file_path
+                ));
+            }
+        }
+
+        let new_phase = session.advance_gate_with_graph(&self.graph)?;
         let state_file = self.workspace_root.join(".corridor/active_session.json");
         let _ = session.save_to_disk(&state_file);
 
@@ -1191,43 +1263,244 @@ fn compute_unified_diff(file_path: &str, before: &str, after: &str) -> String {
     if before == after {
         return String::new();
     }
-    let before_lines: Vec<&str> = before.lines().collect();
-    let after_lines: Vec<&str> = after.lines().collect();
+    let before_lines: Vec<&str> = before.split_terminator('\n').collect();
+    let after_lines: Vec<&str> = after.split_terminator('\n').collect();
+    // A line's identity includes its trailing newline; only the final line can lack one,
+    // so a final line whose newline status differs is never part of the common affixes.
+    let before_no_newline = !before.is_empty() && !before.ends_with('\n');
+    let after_no_newline = !after.is_empty() && !after.ends_with('\n');
+    let same_line = |b: usize, a: usize| {
+        before_lines[b] == after_lines[a]
+            && (b + 1 < before_lines.len() || !before_no_newline)
+                == (a + 1 < after_lines.len() || !after_no_newline)
+    };
     let mut prefix = 0;
-    while prefix < before_lines.len()
-        && prefix < after_lines.len()
-        && before_lines[prefix] == after_lines[prefix]
-    {
+    while prefix < before_lines.len() && prefix < after_lines.len() && same_line(prefix, prefix) {
         prefix += 1;
     }
     let mut suffix = 0;
     while suffix < before_lines.len().saturating_sub(prefix)
         && suffix < after_lines.len().saturating_sub(prefix)
-        && before_lines[before_lines.len() - 1 - suffix]
-            == after_lines[after_lines.len() - 1 - suffix]
+        && same_line(
+            before_lines.len() - 1 - suffix,
+            after_lines.len() - 1 - suffix,
+        )
     {
         suffix += 1;
     }
     let b_end = before_lines.len().saturating_sub(suffix);
     let a_end = after_lines.len().saturating_sub(suffix);
+    let old_count = b_end.saturating_sub(prefix);
+    let new_count = a_end.saturating_sub(prefix);
+    // Zero-length ranges name the count of preceding lines, not the next line number.
+    let old_start = if old_count == 0 { prefix } else { prefix + 1 };
+    let new_start = if new_count == 0 { prefix } else { prefix + 1 };
     let mut out = format!(
         "--- a/{}\n+++ b/{}\n@@ -{},{} +{},{} @@\n",
-        file_path,
-        file_path,
-        prefix + 1,
-        b_end.saturating_sub(prefix),
-        prefix + 1,
-        a_end.saturating_sub(prefix),
+        file_path, file_path, old_start, old_count, new_start, new_count,
     );
     for line in &before_lines[prefix..b_end] {
         out.push('-');
         out.push_str(line);
         out.push('\n');
     }
+    if old_count > 0 && b_end == before_lines.len() && before_no_newline {
+        out.push_str("\\ No newline at end of file\n");
+    }
     for line in &after_lines[prefix..a_end] {
         out.push('+');
         out.push_str(line);
         out.push('\n');
     }
+    if new_count > 0 && a_end == after_lines.len() && after_no_newline {
+        out.push_str("\\ No newline at end of file\n");
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_unified_diff;
+
+    // Lines of `content` as (text, ends_with_newline); only the final line can lack a newline.
+    fn split_lines(content: &str) -> Vec<(&str, bool)> {
+        let mut lines: Vec<(&str, bool)> =
+            content.split_terminator('\n').map(|l| (l, true)).collect();
+        if !content.is_empty()
+            && !content.ends_with('\n')
+            && let Some(last) = lines.last_mut()
+        {
+            last.1 = false;
+        }
+        lines
+    }
+
+    fn parse_range(token: &str) -> (usize, usize) {
+        let mut parts = token[1..].split(',');
+        let start: usize = parts.next().unwrap().parse().unwrap();
+        let count: usize = parts.next().map_or(1, |p| p.parse().unwrap());
+        (start, count)
+    }
+
+    // Regression oracle: apply the emitted single-hunk diff to `before` per unified-diff
+    // semantics (a zero-length range starts at the count of preceding lines) and return
+    // the resulting content, so tests compare applied bytes rather than '+' markers.
+    fn apply_unified_diff(before: &str, diff: &str) -> String {
+        let before_lines = split_lines(before);
+        let mut diff_lines = diff.split_terminator('\n');
+        let header = diff_lines
+            .by_ref()
+            .find(|l| l.starts_with("@@"))
+            .expect("diff must contain a hunk header");
+        let fields: Vec<&str> = header.split(' ').collect();
+        let (old_start, old_count) = parse_range(fields[1]);
+        let (new_start, new_count) = parse_range(fields[2]);
+        let start_idx = if old_count == 0 {
+            old_start
+        } else {
+            old_start - 1
+        };
+        assert_eq!(
+            if new_count == 0 {
+                new_start
+            } else {
+                new_start - 1
+            },
+            start_idx,
+            "old and new ranges must describe the same position"
+        );
+        let mut removed: Vec<&str> = Vec::new();
+        let mut added: Vec<&str> = Vec::new();
+        let mut removed_no_newline = false;
+        let mut added_no_newline = false;
+        let mut last_kind = ' ';
+        for line in diff_lines {
+            if let Some(text) = line.strip_prefix('-') {
+                removed.push(text);
+                last_kind = '-';
+            } else if let Some(text) = line.strip_prefix('+') {
+                added.push(text);
+                last_kind = '+';
+            } else if line.starts_with('\\') {
+                match last_kind {
+                    '-' => removed_no_newline = true,
+                    '+' => added_no_newline = true,
+                    _ => panic!("newline marker without a preceding line"),
+                }
+            } else {
+                panic!("unexpected diff line: {line}");
+            }
+        }
+        assert_eq!(removed.len(), old_count, "removed count must match header");
+        assert_eq!(added.len(), new_count, "added count must match header");
+        for (i, text) in removed.iter().enumerate() {
+            assert_eq!(
+                before_lines[start_idx + i].0,
+                *text,
+                "removed line must match the original at the hunk position"
+            );
+        }
+        if old_count > 0 && start_idx + old_count == before_lines.len() {
+            assert_eq!(
+                removed_no_newline,
+                !before_lines.last().unwrap().1,
+                "newline marker must reflect the original's final line"
+            );
+        }
+        let mut result: Vec<(&str, bool)> = Vec::new();
+        result.extend_from_slice(&before_lines[..start_idx]);
+        for (i, text) in added.iter().enumerate() {
+            let is_last = i + 1 == added.len();
+            result.push((text, !(is_last && added_no_newline)));
+        }
+        result.extend_from_slice(&before_lines[start_idx + old_count..]);
+        let mut out = String::new();
+        for (i, (text, has_newline)) in result.iter().enumerate() {
+            out.push_str(text);
+            if i + 1 < result.len() || *has_newline {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    fn assert_round_trip(before: &str, after: &str) {
+        let diff = compute_unified_diff("sample.txt", before, after);
+        if before == after {
+            assert!(diff.is_empty(), "identical content must produce no diff");
+            return;
+        }
+        assert_eq!(
+            apply_unified_diff(before, &diff),
+            after,
+            "applying the diff to the original must yield the proposed content\ndiff:\n{diff}"
+        );
+    }
+
+    #[test]
+    fn test_diff_insertion_middle_round_trip() {
+        let diff = compute_unified_diff("sample.txt", "alpha\nbeta\n", "alpha\ninserted\nbeta\n");
+        assert!(
+            diff.contains("@@ -1,0 +2,1 @@"),
+            "insertion after line 1 must use the preceding-line count as old start\ndiff:\n{diff}"
+        );
+        assert_round_trip("alpha\nbeta\n", "alpha\ninserted\nbeta\n");
+    }
+
+    #[test]
+    fn test_diff_insertion_at_start_round_trip() {
+        let diff = compute_unified_diff("sample.txt", "alpha\nbeta\n", "inserted\nalpha\nbeta\n");
+        assert!(
+            diff.contains("@@ -0,0 +1,1 @@"),
+            "insertion at the start must use old start 0\ndiff:\n{diff}"
+        );
+        assert_round_trip("alpha\nbeta\n", "inserted\nalpha\nbeta\n");
+    }
+
+    #[test]
+    fn test_diff_insertion_at_end_round_trip() {
+        assert_round_trip("alpha\nbeta\n", "alpha\nbeta\ninserted\n");
+    }
+
+    #[test]
+    fn test_diff_multi_line_insertion_round_trip() {
+        assert_round_trip("a\nd\n", "a\nb\nc\nd\n");
+    }
+
+    #[test]
+    fn test_diff_deletion_round_trips() {
+        assert_round_trip("alpha\nbeta\ngamma\n", "alpha\ngamma\n");
+        assert_round_trip("alpha\nbeta\n", "beta\n");
+        assert_round_trip("alpha\nbeta\n", "alpha\n");
+        assert_round_trip("a\nb\nc\nd\n", "a\nd\n");
+    }
+
+    #[test]
+    fn test_diff_preserves_crlf_and_detects_line_ending_changes() {
+        assert_round_trip("alpha\r\nbeta\r\n", "alpha\r\nBETA\r\n");
+        assert_round_trip("alpha\r\nbeta\r\n", "alpha\nbeta\n");
+    }
+
+    #[test]
+    fn test_diff_replacement_round_trip() {
+        assert_round_trip("alpha\nbeta\n", "alpha\nBETA\n");
+        assert_round_trip("alpha\nbeta\n", "ALPHA\nBETA\n");
+    }
+
+    #[test]
+    fn test_diff_empty_file_round_trips() {
+        assert_round_trip("", "alpha\nbeta\n");
+        assert_round_trip("alpha\nbeta\n", "");
+        assert_round_trip("", "");
+    }
+
+    #[test]
+    fn test_diff_trailing_newline_round_trips() {
+        assert_round_trip("alpha\nbeta", "alpha\nbeta\n");
+        assert_round_trip("alpha\nbeta\n", "alpha\nbeta");
+        assert_round_trip("alpha\nbeta", "alpha\ngamma");
+        assert_round_trip("alpha\nbeta\n", "alpha\nbeta\ngamma");
+        assert_round_trip("alpha\nbeta", "alpha\nbeta\ngamma\n");
+        assert_round_trip("alpha", "alpha\nbeta\n");
+    }
 }
