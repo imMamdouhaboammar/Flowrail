@@ -144,9 +144,11 @@ impl GitStatusResolver {
         };
 
         let workdir = match repo.workdir() {
-            Some(w) => w,
+            Some(w) => std::fs::canonicalize(w).unwrap_or_else(|_| w.to_path_buf()),
             None => return map,
         };
+        let canonical_root =
+            std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
 
         let mut opts = StatusOptions::new();
         opts.include_untracked(true)
@@ -168,7 +170,7 @@ impl GitStatusResolver {
                 // Cache keys are workspace-relative; entries outside the workspace
                 // must be skipped or their repo-relative path can collide with a local one.
                 let full_path = workdir.join(path_str);
-                let Ok(rel) = full_path.strip_prefix(workspace_root) else {
+                let Ok(rel) = full_path.strip_prefix(&canonical_root) else {
                     continue;
                 };
 
@@ -222,8 +224,12 @@ impl GitStatusResolver {
         let Some(workdir) = repo.workdir() else {
             return Vec::new();
         };
-        let prefix = workspace_root
-            .strip_prefix(workdir)
+        let canonical_workdir =
+            std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+        let canonical_root =
+            std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let prefix = canonical_root
+            .strip_prefix(&canonical_workdir)
             .map(|rel| rel.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
 
