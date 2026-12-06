@@ -290,7 +290,8 @@ fn test_grep_duplicate_input_paths_scanned_once() {
     assert_eq!(report.total_matches, 6);
 }
 
-#[cfg(unix)]
+// APFS on macOS enforces valid UTF-8 filenames and rejects raw 0xFF/0xFE bytes with EILSEQ.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn test_grep_distinct_paths_are_not_deduplicated_by_lossy_display() {
     use std::ffi::OsString;
