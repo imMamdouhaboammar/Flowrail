@@ -134,12 +134,12 @@ Flowrail implements 10 stateful MCP tools over JSON-RPC 2.0 stdio (accepts both 
 | `flowrail_find_symbols` | Definition-first symbol search with typo-tolerant subword matching. |
 | `flowrail_grep` | In-memory definition grep; scope can be restricted to the active corridor. |
 | `flowrail_open` | Opens a session with `READ_FLOW` or `MUTATE_CONTRACT` intent; unlocks Gate 0. |
-| `flowrail_inspect_gate` | Returns the source slice, imported contracts, and blast radius for Gate $N$. |
+| `flowrail_inspect_gate` | Returns the source slice, imported contracts, and blast radius for Gate `N`. |
 | `flowrail_propose_edit` | Previews (`dry_run`) or applies `new_file_content` / targeted `edits[]`, returns a unified `diff`, computes contract deltas, and reports `syntax_clean` + `diagnostics_scope`. |
-| `flowrail_advance_gate` | Verifies the active gate, locks it, and unlocks Gate $N+1$. |
+| `flowrail_advance_gate` | Verifies the active gate, locks it, and unlocks Gate `N+1`. |
 | `flowrail_abort_or_rollback` | Restores files to any prior gate checkpoint. |
 | `flowrail_export_artifact` | Exports session state or architecture plans as structured JSON. |
-| `flowrail_enrich_artifact` | Applies validated AI enrichment (actionable steps, visible wins, diagnostics) with zero hallucination. |
+| `flowrail_enrich_artifact` | Applies enrichment (actionable steps, visible wins, diagnostics) validated against canonical graph symbols. |
 
 ---
 
@@ -154,7 +154,7 @@ We are calling for community contributors to build and maintain language bridges
 - **Go (`flowrail-go-bridge`):** Slicing via `scip-go` or `gopls`, interface matching, and struct contract hashing for Gin, Echo, Fiber, and gRPC services.
 - **Java / Kotlin / C#:** Enterprise graph slicing via SCIP language indexers.
 
-If you are interested in building or testing a language bridge, check out our [Contributing Guide](CONTRIBUTING.md) to get started.
+See [CONTRIBUTING.md](CONTRIBUTING.md) to build or test a language bridge.
 
 ---
 
